@@ -1,0 +1,32 @@
+{
+	"name": "vxsteamcommunity-com",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"worker": "cargo install -q worker-build --version ^0.9 --root target/tools && target/tools/bin/worker-build --release && perl -pi -e 's/import source /import /' build/index.js",
+		"dev": "bun run worker && cf dev",
+		"build": "bun run worker && cf build",
+		"deploy": "bun run worker && cf deploy",
+		"check": "bun run worker && cf workers types && vp check",
+		"format": "vp fmt",
+		"test": "bun run worker && cargo test && vp test",
+		"typecheck": "bun run worker && cf workers types && vp check --no-fmt --no-lint"
+	},
+	"devDependencies": {
+		"@cloudflare/oxlint-config": "0.3.0",
+		"@cloudflare/vite-plugin": "^2.0.0",
+		"@cloudflare/vitest-plugin": "^1.8.3",
+		"cf": "^1.4.0",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vite-plus": "1.10.0",
+		"vitest": "5.1.2"
+	},
+	"overrides": {
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vitest": "5.1.2"
+	},
+	"engines": {
+		"node": "^22.19.0 || ^24.11.0 || >=26.0.0"
+	}
+}

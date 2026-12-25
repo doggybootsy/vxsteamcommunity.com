@@ -1,0 +1,265 @@
+use regex::{Captures, Regex};
+use std::sync::LazyLock;
+
+/// Declares lazily compiled regexes
+macro_rules! regexes {
+	($($name:ident = $pattern:expr;)+) => {
+		$(static $name: std::sync::LazyLock<regex::Regex> =
+			std::sync::LazyLock::new(|| regex::Regex::new($pattern).expect("regex should be valid"));)+
+	};
+}
+
+/// Text length the way JavaScript, and so Discord's client, counts it
+pub fn utf16_len(text: &str) -> usize {
+	text.chars().map(char::len_utf16).sum()
+}
+
+/// Shortens text to at most `max` UTF-16 units, on a line or word boundary when there is one in the second half
+pub fn truncate(text: &str, max: usize) -> String {
+	if utf16_len(text) <= max {
+		return text.to_owned();
+	}
+
+	let mut units = 0;
+	let cut = text
+		.char_indices()
+		.find(|(_, char)| {
+			units += char.len_utf16();
+			units >= max.max(1)
+		})
+		.map_or(text, |(index, _)| &text[..index]);
+
+	let end = ['\n', ' ']
+		.into_iter()
+		.filter_map(|boundary| cut.rfind(boundary))
+		.find(|&index| utf16_len(&cut[..index]) * 2 > max)
+		.unwrap_or(cut.len());
+
+	format!("{}…", cut[..end].trim_end())
+}
+
+pub fn escape_html(text: &str) -> String {
+	text.replace('&', "&amp;")
+		.replace('<', "&lt;")
+		.replace('>', "&gt;")
+		.replace('"', "&quot;")
+		.replace('\'', "&#39;")
+}
+
+/// 1234567 -> 1,234,567
+pub fn group_digits(number: u64) -> String {
+	let digits = number.to_string();
+	let mut grouped = String::new();
+
+	for (index, digit) in digits.chars().enumerate() {
+		if index > 0 && (digits.len() - index).is_multiple_of(3) {
+			grouped.push(',');
+		}
+		grouped.push(digit);
+	}
+
+	grouped
+}
+
+/// 1234567 -> 1.2M
+pub fn compact_number(number: u64) -> String {
+	if number < 1000 {
+		return number.to_string();
+	}
+
+	let units = [(1_000, "K"), (1_000_000, "M"), (1_000_000_000, "B"), (1_000_000_000_000, "T")];
+	let tenths = |unit: u64| (u128::from(number) * 10 + u128::from(unit) / 2) / u128::from(unit);
+
+	// Rounding can reach the next unit, 999,950 is 1M and not 1000K
+	let (unit, suffix) = units.into_iter().find(|&(unit, _)| tenths(unit) < 10_000).unwrap_or(units[3]);
+	let tenths = tenths(unit);
+
+	match tenths % 10 {
+		0 => format!("{}{suffix}", tenths / 10),
+		decimal => format!("{}.{decimal}{suffix}", tenths / 10),
+	}
+}
+
+/// Formats unix seconds like JavaScript's `Date.prototype.toISOString`
+pub fn iso_date(timestamp: u32) -> String {
+	let (days, seconds) = (timestamp / 86400, timestamp % 86400);
+
+	// https://howardhinnant.github.io/date_algorithms.html#civil_from_days
+	let shifted = days + 719_468;
+	let era = shifted / 146_097;
+	let day_of_era = shifted % 146_097;
+	let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+	let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+	let shifted_month = (5 * day_of_year + 2) / 153;
+	let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+	let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+	let year = year_of_era + era * 400 + u32::from(month <= 2);
+
+	format!(
+		"{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+		seconds / 3600,
+		seconds / 60 % 60,
+		seconds % 60
+	)
+}
+
+regexes! {
+	MARKDOWN = r"[\\*_~`|\[\]<>#]";
+	VISIBLE_TEXT = r"[^\s*_~|]";
+}
+
+pub fn escape_markdown(text: &str) -> String {
+	MARKDOWN.replace_all(text, r"\$0").into_owned()
+}
+
+/// Whether there is anything besides whitespace and markdown
+fn has_visible_text(text: &str) -> bool {
+	VISIBLE_TEXT.is_match(text)
+}
+
+// Flags, keycaps, and pictographs with their modifiers and joiners. ©, ® and ™ only count when forced to emoji style
+const EMOJI: &str = r"(?:[\x{1F1E6}-\x{1F1FF}]{2}|[0-9#*]\x{FE0F}?\x{20E3}|[©®™]\x{FE0F}|[\p{Extended_Pictographic}--[©®™]](?:\x{FE0F}|[\x{1F3FB}-\x{1F3FF}])?(?:\x{200D}\p{Extended_Pictographic}(?:\x{FE0F}|[\x{1F3FB}-\x{1F3FF}])?)*)";
+
+regexes! {
+	LEADING_EMOJI = &format!(r"^(?:{EMOJI}\s*)+");
+	TRAILING_EMOJI = &format!(r"(?:\s*{EMOJI})+$");
+	ANY_EMOJI = &format!(r"{EMOJI}\s*");
+}
+
+/// Discord doesn't render masked links that have emoji in their text, so emoji around the text are moved
+/// outside the link and any left inside are removed
+/// <https://github.com/discord/discord-api-docs/issues/6810>
+pub fn masked_link(text: &str, url: &str) -> String {
+	let (leading, rest) = text.split_at(LEADING_EMOJI.find(text).map_or(0, |found| found.end()));
+	let (label, trailing) = rest.split_at(TRAILING_EMOJI.find(rest).map_or(rest.len(), |found| found.start()));
+	let label = ANY_EMOJI.replace_all(label, "");
+	let label = label.trim();
+
+	// Only emoji, so there is no text to mask the url with
+	if !has_visible_text(label) {
+		return format!("{text} <{url}>");
+	}
+
+	format!("{leading}[{label}]({url}){trailing}")
+}
+
+regexes! {
+	EMBEDDED_MEDIA = r"(?i)\[img\b[^\]]*\](?s:.)*?\[/img\]|\[previewyoutube\b[^\]]*\](?s:.)*?\[/previewyoutube\]";
+	ANY_TAG = r"\[[^\]]*\]";
+	WHITESPACE = r"\s+";
+}
+
+/// Strips all of the bbcode from a description
+pub fn to_plain_text(description: &str) -> String {
+	let text = EMBEDDED_MEDIA.replace_all(description, "");
+	let text = ANY_TAG.replace_all(&text, "");
+
+	WHITESPACE.replace_all(&text, " ").trim().to_owned()
+}
+
+/// Applied in order
+static BBCODE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+	[
+		(r"\r\n?", "\n"),
+		(r"(?is)\[b\](.*?)\[/b\]", "**${1}**"),
+		(r"(?is)\[i\](.*?)\[/i\]", "*${1}*"),
+		(r"(?is)\[u\](.*?)\[/u\]", "__${1}__"),
+		(r"(?is)\[strike\](.*?)\[/strike\]", "~~${1}~~"),
+		(r"(?is)\[spoiler\](.*?)\[/spoiler\]", "||${1}||"),
+		(r"(?is)\[url\](.*?)\[/url\]", "<${1}>"),
+		(r"(?is)\[img\].*?\[/img\]", ""),
+		(r"(?i)\[previewyoutube=.*?\](?s:.)*?\[/previewyoutube\]", ""),
+		(r"(?is)\[h1\](.*?)\[/h1\]", "## ${1}"),
+		(r"(?is)\[h2\](.*?)\[/h2\]", "### ${1}"),
+		(r"(?is)\[h3\](.*?)\[/h3\]", "#### ${1}"),
+	]
+	.map(|(pattern, replacement)| (Regex::new(pattern).expect("regex should be valid"), replacement))
+	.into()
+});
+
+regexes! {
+	QUOTE = r"(?is)\[quote\](.*?)\[/quote\]";
+	LIST = r"(?i)\[/?list\]";
+	COLOR = r"(?is)\[color=[^\]]+\](.*?)\[/color\]";
+	SIZE = r"(?is)\[size=[^\]]+\](.*?)\[/size\]";
+	TABLE = r"(?i)\[(?:table|tr|td|th).*?\]|\[/(?:table|tr|td|th)\]";
+	LINK_OR_TAG = r"(?i)\[url=([^\]]+)\]((?s:.)*?)\[/url\]|\[[^\]]+\]";
+	NON_EMPTY_TAG = r"\[[^\]]+\]";
+	BLANK_LINES = r"\n{3,}";
+}
+
+/// Turns Steam's bbcode into Discord's markdown
+pub fn format_workshop_text(text: &str) -> String {
+	let mut text = text.to_owned();
+
+	for (pattern, replacement) in BBCODE.iter() {
+		text = pattern.replace_all(&text, *replacement).into_owned();
+	}
+
+	let text = QUOTE.replace_all(&text, |quote: &Captures| {
+		quote[1].trim().split('\n').map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+	});
+	let text = LIST.replace_all(&text, "").replace("[*]", "• ");
+	let text = COLOR.replace_all(&text, "${1}");
+	let text = SIZE.replace_all(&text, "${1}");
+	let text = TABLE.replace_all(&text, "");
+
+	// Links are built in the same pass that strips unknown tags, so their brackets are never rescanned
+	let text = LINK_OR_TAG.replace_all(&text, |link: &Captures| {
+		let (Some(href), Some(label)) = (link.get(1), link.get(2)) else { return String::new() };
+		let label = NON_EMPTY_TAG.replace_all(label.as_str(), "");
+		let label = label.trim();
+
+		// Links around an image have no text left (or only leftover markdown), so drop them
+		if has_visible_text(label) { masked_link(label, href.as_str()) } else { String::new() }
+	});
+
+	BLANK_LINES.replace_all(&text, "\n\n").trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn truncates_on_boundaries() {
+		assert_eq!(truncate("short", 5), "short");
+		assert_eq!(truncate("hello big world", 12), "hello big…");
+		assert_eq!(truncate("aaaaaaaaaa", 5), "aaaa…");
+		assert_eq!(truncate("ab", 1), "…");
+		// Never splits a surrogate pair
+		assert_eq!(truncate("a😀😀😀", 4), "a😀…");
+	}
+
+	#[test]
+	fn formats_numbers() {
+		let cases = [(0, "0"), (999, "999"), (1000, "1K"), (1250, "1.3K"), (999_949, "999.9K"), (999_950, "1M"), (12_345_678, "12.3M")];
+		for (number, expected) in cases {
+			assert_eq!(compact_number(number), expected);
+		}
+		assert_eq!(group_digits(123), "123");
+		assert_eq!(group_digits(1_234_567), "1,234,567");
+	}
+
+	#[test]
+	fn formats_dates() {
+		assert_eq!(iso_date(0), "1970-01-01T00:00:00.000Z");
+		assert_eq!(iso_date(1_709_210_096), "2024-02-29T12:34:56.000Z");
+		assert_eq!(iso_date(1_735_689_599), "2024-12-31T23:59:59.000Z");
+	}
+
+	#[test]
+	fn moves_emoji_out_of_links() {
+		assert_eq!(masked_link("🔥 Cool 🎉 mod ❤️", "u"), "🔥 [Cool mod](u) ❤️");
+		assert_eq!(masked_link("🔥", "u"), "🔥 <u>");
+		assert_eq!(masked_link("Mod™ 2", "u"), "[Mod™ 2](u)");
+	}
+
+	#[test]
+	fn converts_bbcode() {
+		assert_eq!(format_workshop_text("[h1]Hi[/h1]\r\n[b]a[/b] [u]b[/u]"), "## Hi\n**a** __b__");
+		assert_eq!(format_workshop_text("[quote]a\nb[/quote]"), "> a\n> b");
+		assert_eq!(format_workshop_text("[url=https://a.b][b]x[/b][/url][url=https://a.b][img]y[/img][/url]"), "[**x**](https://a.b)");
+		assert_eq!(to_plain_text("[IMG]x[/IMG][b]a[/b]\n\n b"), "a b");
+	}
+}
