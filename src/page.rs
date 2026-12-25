@@ -1,16 +1,21 @@
 use crate::{
 	color::{Tint, fallback_tint},
 	community::{Details, Preview},
-	component::{GalleryImage, community_container, create_container, profile_container},
+	component::{
+		GalleryImage, community_container, create_container, is_artwork_or_screenshot, preview_url,
+		profile_container,
+	},
 	profile::Profile,
 	steam::{Player, WorkshopItem},
 	text::{escape_html, group_digits, iso_date, to_plain_text, truncate},
-	thumbnail::Thumbnail,
+	thumbnail::{MAX_MEDIA_URL_LENGTH, Thumbnail},
+	video::Video,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 // https://docs.discord.com/developers/link-previews/component-embeds#adding-the-payload
 const MAX_PAYLOAD_BYTES: usize = 3000;
+pub(crate) const MAX_COMPONENTS: usize = 40;
 const DESCRIPTION_LENGTHS: [usize; 5] = [1000, 750, 500, 250, 0];
 const MAX_OG_DESCRIPTION_LENGTH: usize = 300;
 /// Images narrower than this get cropped too much by the large twitter card
@@ -18,12 +23,38 @@ const MIN_LARGE_CARD_RATIO: f64 = 1.5;
 
 pub struct Context<'a> {
 	pub item: &'a WorkshopItem,
+	pub video: Option<&'a Video>,
 	pub creator: &'a Player,
 	pub thumbnail: Option<&'a Thumbnail>,
+	pub game_icon: Option<&'a str>,
 	pub gallery: &'a [GalleryImage],
 	pub item_id: &'a str,
 	pub page_url: &'a str,
 	pub steam_url: &'a str,
+}
+
+// Count the container itself, every nested row and its buttons, and section
+// accessories. Gallery items are media, not components.
+fn component_count(component: &Value) -> usize {
+	let mut count = 1;
+	if let Some(children) = component["components"].as_array() {
+		count += children.iter().map(component_count).sum::<usize>();
+	}
+	if let Some(accessory) = component.get("accessory") {
+		count += component_count(accessory);
+	}
+	count
+}
+
+fn media_fits(component: &Value) -> bool {
+	if let Some(url) = component["media"]["url"].as_str() {
+		return url.chars().count() <= MAX_MEDIA_URL_LENGTH;
+	}
+	["components", "items"].iter().all(|key| {
+		component[*key]
+			.as_array()
+			.is_none_or(|children| children.iter().all(media_fits))
+	}) && component.get("accessory").is_none_or(media_fits)
 }
 
 /// Try each layout with and without optional icons before shortening text or dropping artwork.
@@ -35,6 +66,9 @@ fn component_script<Layout: Copy>(
 	for layout in layouts {
 		for extra in [Some(tint), None] {
 			let component = render(layout, extra);
+			if component_count(&component) > MAX_COMPONENTS || !media_fits(&component) {
+				continue;
+			}
 
 			// Prevent user text containing "</script>" from closing the tag.
 			let payload = json!({ "component": component }).to_string().replace('<', "\\u003c");
@@ -97,30 +131,35 @@ impl Meta {
 
 /// A page with link preview tags, people that open it get sent to the workshop item
 pub fn render(context: &Context) -> String {
-	let Context { item, creator, thumbnail, gallery, item_id, page_url, steam_url } = *context;
+	let Context { item, creator, thumbnail, gallery, item_id, page_url, steam_url, .. } = *context;
 
 	let tint = thumbnail
 		.and_then(|image| image.tint)
 		.unwrap_or_else(|| fallback_tint(&item.creator, item_id));
-	let payload = component_script(tint, DESCRIPTION_LENGTHS, |length, extra| {
-		create_container(context, tint, length, extra)
+	let primary = thumbnail
+		.map(|image| image.url.clone())
+		.or_else(|| preview_url(item))
+		.or_else(|| match context.video {
+			Some(Video::YouTube { id }) => Some(Video::poster(id)),
+			_ => None,
+		});
+	// A failed color sample need not leave a screenshot or artwork without an image.
+	let visual = is_artwork_or_screenshot(item) || context.video.is_some();
+	let image = primary.as_deref().filter(|_| visual || thumbnail.is_some());
+	let layouts = [(1000, false), (1000, true), (750, true), (500, true), (250, true), (120, true), (0, true)];
+	let payload = component_script(tint, layouts, |(length, compact), extra| {
+		create_container(context, tint, image, length, compact, extra)
 	});
 
 	let description = truncate(&to_plain_text(&item.file_description), MAX_OG_DESCRIPTION_LENGTH);
 	let tags: Vec<_> = item.tags.iter().map(|tag| tag.name()).collect();
 
 	// Most sites only use the first image, so the item's own preview goes before the gallery
-	let preview = match thumbnail {
-		Some(thumbnail) => Some(PreviewImage {
-			url: &thumbnail.url,
-			size: Some((thumbnail.width, thumbnail.height)),
-			content_type: thumbnail.content_type.as_deref(),
-		}),
-		None if !item.preview_url.is_empty() => {
-			Some(PreviewImage { url: &item.preview_url, ..Default::default() })
-		}
-		None => None,
-	};
+	let preview = primary.as_deref().map(|url| PreviewImage {
+		url,
+		size: thumbnail.map(|image| (image.width, image.height)),
+		content_type: thumbnail.and_then(|image| image.content_type.as_deref()),
+	});
 
 	let gallery_images = gallery.iter().map(|image| PreviewImage {
 		url: &image.url,
@@ -148,7 +187,13 @@ pub fn render(context: &Context) -> String {
 			"Steam Workshop"
 		},
 	);
-	meta.add("og:type", "article");
+	if let Some(Video::Direct { url, mime }) = context.video {
+		meta.add("og:type", "video.other");
+		meta.add("og:video", url);
+		meta.add("og:video:type", mime);
+	} else {
+		meta.add("og:type", "article");
+	}
 	meta.add("og:locale", "en_US");
 	meta.add("og:url", page_url);
 	meta.add("og:title", &item.title);
@@ -157,15 +202,26 @@ pub fn render(context: &Context) -> String {
 		meta.add_image(image, &item.title);
 	}
 
-	meta.add("article:published_time", &iso_date(item.time_created));
-	meta.add("article:modified_time", &iso_date(item.time_updated));
+	if item.time_created > 0 {
+		meta.add("article:published_time", &iso_date(item.time_created));
+	}
+	if item.time_updated > item.time_created {
+		meta.add("article:modified_time", &iso_date(item.time_updated));
+	}
 	meta.add("article:author", &creator.profileurl);
 	meta.add("article:section", item.app_name.as_deref().unwrap_or_default());
 	for tag in &tags {
 		meta.add("article:tag", tag);
 	}
 
-	meta.add("twitter:card", if is_wide { "summary_large_image" } else { "summary" });
+	meta.add(
+		"twitter:card",
+		if is_wide || (visual && cover.is_some()) {
+			"summary_large_image"
+		} else {
+			"summary"
+		},
+	);
 	meta.add("twitter:url", page_url);
 	meta.add("twitter:title", &item.title);
 	meta.add("twitter:description", &description);

@@ -35,14 +35,20 @@ const item = {
 	tags: [{ tag: "Addon" }],
 };
 
-function mockSteam(details: object): void {
+function mockSteam(details: object, personaname = "doggy"): void {
 	vi.stubGlobal("fetch", async ({ url, cf }: Request) => {
 		expect(cf).toEqual({ cacheEverything: true, cacheTtlByStatus: expect.any(Object) });
 
 		return url.includes("GetPlayerSummaries")
 			? Response.json({
 					response: {
-						players: [{ personaname: "doggy", profileurl: "https://steamcommunity.com/id/doggy/" }],
+						players: [
+							{
+								steamid: "765",
+								personaname,
+								profileurl: "https://steamcommunity.com/id/doggy/",
+							},
+						],
 					},
 				})
 			: Response.json({ response: { publishedfiledetails: [details] } });
@@ -174,16 +180,21 @@ it.each([
 	);
 	vi.stubGlobal("fetch", fetch);
 	const response = await fetchWorker(ITEM_URL);
-	expect(response.status).toBe(404);
+	expect(response.status).toBe(302);
+	expect(response.headers.get("location")).toBe(
+		"https://steamcommunity.com/sharedfiles/filedetails/?id=123",
+	);
 	expect(fetch).toHaveBeenCalledTimes(1);
 	expect(await response.text()).not.toContain(item.title);
 });
 
-it("responds with a 404 when Steam doesn't have the item", async () => {
+it("lets Steam handle an item that is missing from the API", async () => {
 	mockSteam({ result: 9 });
-
 	const response = await fetchWorker(ITEM_URL);
-	expect(response.status).toBe(404);
+	expect(response.status).toBe(302);
+	expect(response.headers.get("location")).toBe(
+		"https://steamcommunity.com/sharedfiles/filedetails/?id=123",
+	);
 });
 
 it("shows a public profile's bio, animated avatar, badges and three most played games", async () => {
@@ -373,6 +384,7 @@ it("renders a custom Steam profile and redirects to Steam", async () => {
 	const avatar = "https://avatars.steamstatic.com/example.jpg";
 	mockProfile({
 		personaname: "Ven & Co",
+		communityvisibilitystate: 3,
 		profileurl: profile,
 		avatarfull: avatar,
 		gameextrainfo: "Portal 2",
@@ -401,9 +413,11 @@ it("supports profiles without public activity or a trailing slash", async () => 
 	expect(html).not.toContain("Member since");
 });
 
-it("returns 404 for unknown profile names", async () => {
+it("opens Steam for unknown profile names", async () => {
 	mockProfile(null);
-	expect((await fetchWorker(preview)).status).toBe(404);
+	const response = await fetchWorker(preview);
+	expect(response.status).toBe(302);
+	expect(response.headers.get("location")).toBe(profile);
 });
 
 it("looks up numeric profiles without resolving a vanity name", async () => {
@@ -425,6 +439,33 @@ it("decodes Steam entities once before formatting Discord and Open Graph text", 
 	expect(content).toContain('A & B "Mod"');
 	expect(content).toContain("**It's “good”** &unknown; &quot; </script>");
 	expect(html).toContain('<meta property="og:title" content="A &amp; B &quot;Mod&quot;">');
+});
+
+it("preserves literal punctuation in shared artwork titles and creator links", async () => {
+	mockSteam({ ...item, file_type: 3, title: "Hey. Welcome to the tea &lt;3" }, "Creator | &lt;3");
+	const html = await (
+		await fetchWorker("https://example.com/sharedfiles/filedetails/?id=850498968&a")
+	).text();
+	const payload = componentPayload(html);
+	const heading = JSON.parse(payload).component.components[0].content;
+	expect(heading).toContain(
+		"## [Hey. Welcome to the tea <3](https://steamcommunity.com/sharedfiles/filedetails/?id=850498968)",
+	);
+	expect(heading).toContain("by [Creator | <3](https://steamcommunity.com/id/doggy/)");
+	expect(payload).toContain(String.raw`tea \u003c3`);
+	expect(html).toContain('property="og:title" content="Hey. Welcome to the tea &lt;3"');
+});
+
+it("keeps hearts and punctuation in profile links", async () => {
+	mockProfile({
+		personaname: "Player_one | <3 #2",
+		profileurl: profile,
+		communityvisibilitystate: 3,
+	});
+	const html = await (await fetchWorker(preview)).text();
+	expect(JSON.parse(componentPayload(html)).component.components[0].content).toContain(
+		`## [Player_one | <3 #2](${profile})`,
+	);
 });
 
 it("supports the Workshop alias and displays shared screenshots without subscriber counts", async () => {
@@ -450,7 +491,7 @@ it.each([
 	["market/search?q=hat&appid=730", "red_magnifyingglass", "Search results for hat"],
 	[
 		"market/listings/730/AK-47%20%7C%20Redline%20%28Field-Tested%29",
-		"sky_bill",
+		"sky_shop",
 		"Counter-Strike 2",
 	],
 ])("shows the default icon on %s", async (path, key, label) => {
@@ -461,7 +502,7 @@ it.each([
 });
 
 it("keeps profile actions clean with duplicate slashes, a query and an anchor", async () => {
-	mockProfile({ personaname: "Ven", profileurl: profile });
+	mockProfile({ personaname: "Ven", profileurl: profile, communityvisibilitystate: 3 });
 	const html = await (
 		await fetchWorker("https://example.com//id///Vendicated///?ref=foo#inventory")
 	).text();
@@ -522,7 +563,11 @@ it.each([
 		"Ven :: Review for Counter-Strike 2",
 		"Read the review on Steam",
 	],
-	["profiles/765/inventory/", "Ven :: Inventory", "Inventory"],
+	[
+		"profiles/765/inventory/",
+		"Ven :: Inventory",
+		"Steam Community inventory is private or unavailable",
+	],
 	["app/730/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
 	["groups/test/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
 	["discussions/forum/0/42/", "Topic :: Steam", "by Ven\nFirst post"],
@@ -536,7 +581,7 @@ it.each([
 	[
 		"market/search?q=red%20hat&appid=730",
 		"Counter-Strike 2 :: Community Market",
-		"Search results for red hat",
+		"Search results for red hat\nSteam is rate limiting Market requests. Try again later.",
 	],
 ])("previews %s through Steam APIs", async (path, title, description) => {
 	const destination = "https://steamcommunity.com/" + path;

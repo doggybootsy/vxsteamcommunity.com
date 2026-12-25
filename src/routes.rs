@@ -26,7 +26,7 @@ pub enum Target<'a> {
 	Discussion { owner: &'a str, name: &'a str, forum: &'a str, topic: &'a str },
 	Announcements { owner: &'a str, name: &'a str },
 	Announcement { owner: &'a str, name: &'a str, post: &'a str },
-	Listing(&'a str, &'a str),
+	Listing { appid: &'a str, hash: &'a str, detail: Option<String> },
 	MarketSearch(Option<String>, String),
 	Changelog { file: &'a str, page: u32 },
 	PopularFiles(Browse),
@@ -40,7 +40,7 @@ pub enum UserPage<'a> {
 	Games,
 	RecentGames,
 	Achievements(&'a str),
-	Inventory { appid: u32, contextid: u64 },
+	Inventory { appid: u32, contextid: u64, scoped: bool },
 	Badges,
 	Badge { badgeid: u32 },
 	GameCards { appid: u32, foil: bool },
@@ -95,6 +95,7 @@ pub fn compact_destination(destination: &str) -> String {
 		let keep = match name.as_ref() {
 			"id" | "appid" | "p" => numeric(&value),
 			"contextid" => path.ends_with("/inventory") && numeric(&value),
+			"detail" => path.starts_with("/market/listings/") && listing_id(&value),
 			"tab" => {
 				(path.ends_with("/games") && value == "recent")
 					|| (path.contains("/stats/") && value == "achievements")
@@ -182,6 +183,7 @@ fn files(url: &Url, path: &str) -> Option<UserPage<'static>> {
 // Browsers never send Steam's #appid_contextid fragment to the Worker.
 // Accept an explicit query and infer the context only for known inventories.
 fn inventory(appid: Option<String>, contextid: Option<String>) -> Option<UserPage<'static>> {
+	let scoped = appid.is_some() || contextid.is_some();
 	let appid = positive_id(appid.as_deref().unwrap_or("753"))?;
 	let contextid = match contextid {
 		Some(value) if numeric(&value) => value.parse::<u64>().ok().filter(|&id| id != 0)?,
@@ -192,7 +194,7 @@ fn inventory(appid: Option<String>, contextid: Option<String>) -> Option<UserPag
 			_ => return None,
 		},
 	};
-	Some(UserPage::Inventory { appid, contextid })
+	Some(UserPage::Inventory { appid, contextid, scoped })
 }
 
 /// Steam selects the game tab via a fragment. Preserve the query on VX
@@ -205,7 +207,7 @@ pub fn select_inventory(url: &mut Url) {
 	{
 		return;
 	}
-	if let Route::Community(Target::UserSection { page: UserPage::Inventory { appid, contextid }, .. }) =
+	if let Route::Community(Target::UserSection { page: UserPage::Inventory { appid, contextid, .. }, .. }) =
 		classify(url)
 	{
 		url.set_fragment(Some(&format!("{appid}_{contextid}")));
@@ -218,6 +220,10 @@ fn numeric(value: &str) -> bool {
 
 fn positive_id(value: &str) -> Option<u32> {
 	value.parse::<u32>().ok().filter(|&id| numeric(value) && id != 0)
+}
+
+fn listing_id(value: &str) -> bool {
+	numeric(value) && value.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
 fn group(owner: &str, name: &str) -> bool {
@@ -366,8 +372,11 @@ pub fn classify(url: &Url) -> Route<'_> {
 			parameter("q").unwrap_or_default(),
 		)),
 		["market", "app", id] if numeric(id) => Community(Target::MarketApp(id)),
-		["market", "listings", id, hash] if numeric(id) && !hash.is_empty() => {
-			Community(Target::Listing(id, hash))
+		["market", "listings", appid, hash] if numeric(appid) && !hash.is_empty() => {
+			// Steam listing IDs exceed JavaScript's safe integer range. Preserve the decimal string.
+			let detail = parameter("detail")
+				.filter(|id| listing_id(id) && parameter("appid").as_deref().is_none_or(|app| app == *appid));
+			Community(Target::Listing { appid, hash, detail })
 		}
 
 		_ => Redirect,
@@ -377,6 +386,27 @@ pub fn classify(url: &Url) -> Route<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn market_details_belong_to_the_selected_app_and_survive_compaction() {
+		let base = "https://steamcommunity.com/market/listings/730/G18FD0320B8043003";
+		let detail = "8564351696217783986";
+		let url = Url::parse(&format!("{base}?appid=730&detail={detail}&via=chat")).unwrap();
+		assert_eq!(
+			classify(&url),
+			Route::Community(Target::Listing {
+				appid: "730",
+				hash: "G18FD0320B8043003",
+				detail: Some(detail.into())
+			})
+		);
+		assert_eq!(compact_destination(url.as_str()), format!("{base}?appid=730&detail={detail}"));
+
+		for query in ["appid=440&detail=12", "detail=0", "detail=%2B3", "detail=18446744073709551616"] {
+			let url = Url::parse(&format!("{base}?{query}")).unwrap();
+			assert!(matches!(classify(&url), Route::Community(Target::Listing { detail: None, .. })));
+		}
+	}
 
 	#[test]
 	fn normalizes_copied_urls_without_changing_data() {
@@ -421,6 +451,7 @@ mod tests {
 					.replace("{steamid64}", "76561199091461669")
 					.replace("{groupid}", "103582791433666425")
 					.replace("{market_hash_name}", "Item%20%7C%20Name%2FTest")
+					.replace("{listingid}", "8564351696217783986")
 					.replace("{appidOrVanity}", "CSGO")
 					.replace("{appid}", "730")
 					.replace("{contextid}", "2")

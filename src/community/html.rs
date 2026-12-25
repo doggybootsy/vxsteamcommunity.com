@@ -42,19 +42,7 @@ pub(super) async fn fetch(path: &str) -> Page {
 		200 => {}
 		_ => return Page::Unavailable,
 	}
-	let size = response
-		.headers()
-		.get("content-length")
-		.ok()
-		.flatten()
-		.and_then(|s| s.parse::<usize>().ok());
-	if size.is_some_and(|bytes| bytes > MAX_DOCUMENT) {
-		return Page::Unavailable;
-	}
-	let Ok(bytes) = http::bytes(response).await else { return Page::Unavailable };
-	if bytes.len() > MAX_DOCUMENT {
-		return Page::Unavailable;
-	}
+	let Ok(bytes) = http::bytes_limited(response, MAX_DOCUMENT).await else { return Page::Unavailable };
 	match std::str::from_utf8(&bytes) {
 		Ok(text) => Page::Public(Html::parse_document(text)),
 		Err(_) => Page::Unavailable,

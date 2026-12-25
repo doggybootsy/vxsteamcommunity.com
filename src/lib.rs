@@ -13,12 +13,18 @@ mod routes;
 mod steam;
 mod text;
 mod thumbnail;
+mod video;
 
-use futures_util::future::join3;
+use futures_util::future::join4;
 use routes::Route;
 use serde::Deserialize;
 use serde_json::json;
-use worker::{Context, Env, Request, RequestInit, Response, Result, Url, console_error, event};
+use worker::{Context, Env, Request, RequestInit, Response, Result, Url, console_warn, event};
+
+// Discord's ten seconds includes subsequent image downloads. Keep a little
+// time to render already-verified content when optional lookups stall.
+const PREVIEW_MS: u64 = 6_000;
+const OPTIONAL_MS: u64 = PREVIEW_MS - 250;
 
 /// Fetches a workshop item and renders its link preview page
 async fn render_workshop(
@@ -26,20 +32,30 @@ async fn render_workshop(
 	page_url: &str,
 	steam_url: &str,
 	api_key: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, steam::Error> {
 	let item = steam::get_workshop_item(item_id, api_key).await?;
 
-	let creator = steam::get_player(&item.creator, api_key);
-	let thumbnail = thumbnail::try_get_thumbnail(&item.preview_url);
+	let video = video::Video::from_item(&item);
+	let creator = steam::creator(&item.creator, api_key);
+	let preview_url = component::preview_url(&item).unwrap_or_default();
+	let thumbnail = thumbnail::try_get_thumbnail(&preview_url);
 	let gallery = component::get_gallery(&item);
+	let game_icon = async {
+		if component::is_artwork_or_screenshot(&item) || video.is_some() {
+			covers::icon::url(page_url, item.game_id()?).await
+		} else {
+			None
+		}
+	};
 
-	let (creator, thumbnail, gallery) = join3(creator, thumbnail, gallery).await;
-	let creator = creator?;
+	let (creator, thumbnail, gallery, game_icon) = join4(creator, thumbnail, gallery, game_icon).await;
 
 	let context = page::Context {
 		item: &item,
+		video: video.as_ref(),
 		creator: &creator,
 		thumbnail: thumbnail.as_ref(),
+		game_icon: game_icon.as_deref(),
 		gallery: &gallery,
 		item_id,
 		page_url,
@@ -181,27 +197,20 @@ fn open_in_steam(mut steam: Url, path: &str) -> Result<Response> {
 	tinted_page(&html)
 }
 
-async fn workshop_page(id: &str, key: &str, steam: &Url, url: &Url) -> Result<Response> {
-	let rendered = render_workshop(id, url.as_str(), steam.as_str(), key).await;
-
-	match rendered {
-		Ok(html) => Response::from_html(html),
-		Err(error) => {
-			console_error!("Failed to retrieve workshop item {id}: {error}");
-			error_response("Failed to retrieve workshop item", 404)
-		}
+fn preview_error(steam: Url, error: steam::Error) -> Result<Response> {
+	match error {
+		// These are expected for links people can open when signed in to Steam.
+		steam::Error::Missing | steam::Error::Restricted => {}
+		steam::Error::Http(error) => console_warn!("Steam preview unavailable: {error}"),
+		error => console_warn!("Steam preview unavailable: {error:?}"),
 	}
-}
-
-fn profile_error(error: String) -> Result<Response> {
-	console_error!("Failed to retrieve profile: {error}");
-	error_response("Failed to retrieve profile", 404)
+	Response::redirect_with_status(steam, 302)
 }
 
 async fn profile_page(id: &str, key: &str, mut steam: Url, url: &Url) -> Result<Response> {
 	let profile = match profile::fetch(id, key).await {
 		Ok(profile) => profile,
-		Err(error) => return profile_error(error),
+		Err(error) => return preview_error(steam, error),
 	};
 
 	// Profile button URLs append section names to this path.
@@ -213,13 +222,16 @@ async fn profile_page(id: &str, key: &str, mut steam: Url, url: &Url) -> Result<
 	Response::from_html(html)
 }
 
-async fn community_page(target: routes::Target<'_>, key: &str, mut steam: Url, page: &Url) -> Result<Response> {
-	routes::select_inventory(&mut steam);
-	let Some(preview) = community::fetch(target, key).await else {
+async fn community_page(target: routes::Target<'_>, key: &str, steam: Url, page: &Url) -> Result<Response> {
+	let deadline = http::Deadline::after(OPTIONAL_MS);
+	let Some(preview) = community::fetch(target, key, deadline).await else {
 		return Response::redirect_with_status(steam, 302);
 	};
 
-	let tint = thumbnail::community_tint(preview.image.as_deref()).await;
+	let tint = deadline
+		.run(thumbnail::community_tint(preview.image.as_deref()))
+		.await
+		.unwrap_or_default();
 	let html = page::render_community(&preview, steam.as_str(), page.as_str(), tint);
 	Response::from_html(html)
 }
@@ -240,8 +252,15 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 		return env.assets("ASSETS")?.fetch(asset.as_str(), Some(init)).await;
 	}
 
+	if url.path().starts_with("/game-icons/") {
+		return covers::icon::serve(&url, &context).await;
+	}
+
 	if url.path().starts_with("/covers/") {
-		return covers::serve(&url, &context).await;
+		return match http::within(3_000, covers::serve(&url, &context)).await {
+			Ok(response) => response,
+			Err(_) => Response::error("Steam artwork unavailable", 504),
+		};
 	}
 
 	// Keep Steam as the destination even for paths starting with //.
@@ -254,33 +273,40 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 
 	steam.set_path(url.path());
 	let route = routes::classify(&url);
-
-	let api_key = env
-		.secret("STEAM_API_KEY")
-		.map(|key| key.to_string())
-		.unwrap_or_default();
-
 	match route {
-		Route::Home => tinted_page(include_str!("html/www.html")),
-		Route::Privacy => privacy_page(&env, &url).await,
+		Route::Home => return tinted_page(include_str!("html/www.html")),
+		Route::Privacy => return privacy_page(&env, &url).await,
 		Route::Redirect => {
 			steam.set_path(original.path());
 			steam.set_query(original.query());
-			Response::redirect_with_status(steam, 302)
+			return Response::redirect_with_status(steam, 302);
 		}
-		Route::Community(target) => community_page(target, &api_key, steam, &url).await,
+		_ => {}
+	}
 
-		_ if api_key.is_empty() => error_response("Internal var STEAM_API_KEY not set!", 500),
-
-		Route::File(id) => workshop_page(&id, &api_key, &steam, &url).await,
-		Route::Player(id) => profile_page(id, &api_key, steam, &url).await,
-		Route::Profile(name) => {
-			let id = match steam::resolve_vanity(name, 1, &api_key).await {
-				Ok(id) => id,
-				Err(error) => return profile_error(error),
-			};
-
-			profile_page(&id, &api_key, steam, &url).await
+	routes::select_inventory(&mut steam);
+	let key = env
+		.secret("STEAM_API_KEY")
+		.map(|key| key.to_string())
+		.unwrap_or_default();
+	let render = async {
+		match route {
+			Route::Community(target) => community_page(target, &key, steam.clone(), &url).await,
+			Route::File(id) => match render_workshop(&id, url.as_str(), steam.as_str(), &key).await {
+				Ok(html) => Response::from_html(html),
+				Err(error) => preview_error(steam.clone(), error),
+			},
+			Route::Player(id) => profile_page(id, &key, steam.clone(), &url).await,
+			Route::Profile(name) => match steam::resolve_vanity(name, 1, &key).await {
+				Ok(id) => profile_page(&id, &key, steam.clone(), &url).await,
+				Err(error) => preview_error(steam.clone(), error),
+			},
+			_ => unreachable!("local pages and redirects handled above"),
 		}
+	};
+
+	match http::within(PREVIEW_MS, render).await {
+		Ok(response) => response,
+		Err(error) => preview_error(steam, error.into()),
 	}
 }

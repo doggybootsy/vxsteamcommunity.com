@@ -1,0 +1,35 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Set up Rust and WebAssembly
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - run: bun install --frozen-lockfile
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build Worker and check formatting, lint and types
+        run: bun run check
+      - name: Rust tests
+        run: cargo test --locked
+      - name: Worker tests
+        run: bun run vp test --run
+      - name: Check Worker packaging and query redaction
+        run: |
+          bun run cf build
+          node -e "require('node:assert/strict').equal(require('./.cloudflare/output/v1/workers/default/worker.config.json').observability.redactQueryString, true)"

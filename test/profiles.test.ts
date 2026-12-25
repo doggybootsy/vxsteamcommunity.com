@@ -188,7 +188,14 @@ function mockEarnedBadges() {
 			case "/ISteamUser/GetPlayerSummaries/v2/":
 				return Response.json({
 					response: {
-						players: [{ personaname: "Ven", profileurl: profile, communityvisibilitystate: 3 }],
+						players: [
+							{
+								steamid: "765",
+								personaname: "Ven",
+								profileurl: profile,
+								communityvisibilitystate: 3,
+							},
+						],
 					},
 				});
 			case "/IPlayerService/GetBadges/v1/":

@@ -2,7 +2,7 @@
 mod reviews;
 use super::{App, Details, Preview, app, files::populate_files};
 use crate::{
-	emojis, profile,
+	emojis, http, profile,
 	routes::UserPage,
 	steam,
 	text::{group_digits, to_plain_text, truncate},
@@ -12,8 +12,8 @@ pub use reviews::ReviewLink;
 use serde::Deserialize;
 use serde_json::json;
 
-pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str) -> Option<Preview> {
-	let player = steam::player_summary(id, key, profile::VISIBILITY_SECONDS).await.ok()?;
+pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str, deadline: http::Deadline) -> Option<Preview> {
+	let player = steam::get_player(id, key).await.ok()?;
 
 	let section = match page {
 		UserPage::Reviews { .. } => "Reviews",
@@ -33,10 +33,11 @@ pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str) -> Option<Pre
 		UserPage::GameCards { .. } => format!("{} :: Game Cards", player.personaname),
 		_ => format!("{} :: {section}", player.personaname),
 	};
+	let restriction = player.restriction();
 	let mut preview = Preview::new(section, &title, "", player.avatarfull);
 
-	if matches!(player.communityvisibilitystate, Some(1 | 2)) {
-		preview.description = "Private profile".to_owned();
+	if let Some(message) = restriction {
+		preview.description = message.to_owned();
 		return Some(preview.with_icon(emojis::PRIVATE));
 	}
 
@@ -44,16 +45,16 @@ pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str) -> Option<Pre
 		UserPage::Reviews { page } => {
 			preview.description = "Browse reviews on Steam".to_owned();
 			preview.description_icon = Some(emojis::LINK);
-			if player.communityvisibilitystate == Some(3) {
-				reviews::populate(&mut preview, id, &player.profileurl, page, key).await;
-			}
+			reviews::populate(&mut preview, id, &player.profileurl, page, key).await;
 		}
-		_ if player.communityvisibilitystate != Some(3) => {}
 		UserPage::Files { appid, section, page } => {
 			populate_files(&mut preview, id, appid, section, page, key).await;
 		}
-		UserPage::Inventory { appid, contextid } => {
-			super::inventory::populate(&mut preview, id, appid, contextid).await
+		UserPage::Inventory { appid, contextid, scoped } => {
+			let populate = super::inventory::populate(&mut preview, id, appid, contextid, scoped);
+			if deadline.run(populate).await.is_err() && preview.description.is_empty() {
+				preview.description = "Inventory temporarily unavailable".into();
+			}
 		}
 		UserPage::Games => {
 			if let Some(library) = profile::library(id, key, true).await {

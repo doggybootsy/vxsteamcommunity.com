@@ -1,23 +1,39 @@
-use super::{SEPARATOR, illustrated_text, text_display};
-use crate::{color::Tint, community::listing::Stats, emojis, text::escape_markdown};
-use serde_json::{Value, json};
+use super::illustrated_text;
+use crate::{community::listing::Stats, text::escape_markdown};
+use serde_json::Value;
 
-pub(super) fn details(
-	section: &str,
-	title: &str,
-	image: Option<&str>,
-	stats: &Stats,
-	extra: Option<Tint>,
-) -> Vec<Value> {
-	let game = escape_markdown(&stats.game);
-	let mut heading = format!("-# {}{game}\n## {section}{title}", emojis::PRICE.optional(extra));
-	if !stats.attributes.is_empty() {
-		heading += &format!("\n-# {}", escape_markdown(&stats.attributes.join(" • ")));
+// Put the exterior beside the item type so it doesn't wrap halfway through
+// a title. Keep other parenthesized text and the original Open Graph title.
+fn split_exterior(title: &str) -> (&str, Option<&str>) {
+	if let Some((name, condition)) = title.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+		&& !name.is_empty()
+		&& matches!(condition, "Factory New" | "Minimal Wear" | "Field-Tested" | "Well-Worn" | "Battle-Scarred")
+	{
+		return (name, Some(condition));
 	}
-	let mut parts = vec![illustrated_text(heading, image)];
+	(title, None)
+}
+
+pub(super) fn details(section: &str, title: &str, image: Option<&str>, stats: &Stats) -> Vec<Value> {
+	let (name, exterior) = split_exterior(title);
+	let mut text = format!("### {name}\n-# {section}{}", escape_markdown(&stats.game));
+	for label in exterior.into_iter().chain(stats.attributes.iter().map(String::as_str)) {
+		let label = if name.starts_with('★') {
+			label.trim_start_matches("★ ")
+		} else {
+			label
+		};
+		text += &format!(" • {}", escape_markdown(label));
+	}
+	if !stats.properties.is_empty() {
+		text += &format!("\n-# {}", escape_markdown(&stats.properties.join(" • ")));
+	}
+	if let Some(selection) = &stats.selection {
+		text += &format!("\n**{}**", escape_markdown(selection));
+	}
 	if !stats.prices.is_empty() {
-		parts.push(json!({ "type": SEPARATOR }));
-		parts.push(text_display(escape_markdown(&stats.prices.join(" • "))));
+		let prefix = if stats.selection.is_some() { "-# " } else { "" };
+		text += &format!("\n{prefix}{}", escape_markdown(&stats.prices.join(" • ")));
 	}
-	parts
+	vec![illustrated_text(text, image)]
 }

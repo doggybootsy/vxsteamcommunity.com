@@ -95,9 +95,7 @@ async fn authors(posts: &mut [Post], key: &str) {
 	}
 	ids.sort();
 	ids.dedup();
-	let params = [("key", key), ("steamids", &ids.join(","))];
-	let Ok(result) = steam::request::<Authors>("ISteamUser/GetPlayerSummaries/v2", &params, CACHE_SECONDS).await
-	else {
+	let Ok(result) = steam::player_summaries::<Authors>(&ids.join(","), key).await else {
 		return;
 	};
 	for post in posts {

@@ -87,7 +87,7 @@ impl Preview {
 	}
 }
 
-pub async fn fetch(target: Target<'_>, key: &str) -> Option<Preview> {
+pub async fn fetch(target: Target<'_>, key: &str, deadline: http::Deadline) -> Option<Preview> {
 	match target {
 		Target::GameHub(id) => hub::fetch(id, key).await,
 		Target::AppReviews(id) => user::app_reviews(id, key).await,
@@ -105,7 +105,7 @@ pub async fn fetch(target: Target<'_>, key: &str) -> Option<Preview> {
 				user.to_owned()
 			};
 
-			user::fetch(&id, page, key).await
+			user::fetch(&id, page, key, deadline).await
 		}
 
 		Target::Group(owner, name) => Some(group(owner, name).await?.group_details.preview()),
@@ -114,7 +114,7 @@ pub async fn fetch(target: Target<'_>, key: &str) -> Option<Preview> {
 		}
 		Target::Announcements { owner, name } => announcement::list(owner, name).await,
 		Target::Announcement { owner, name, post } => announcement::fetch(owner, name, post, key).await,
-		Target::Listing(id, hash) => listing::fetch(id, hash).await,
+		Target::Listing { appid, hash, detail } => listing::fetch(appid, hash, detail.as_deref()).await,
 
 		Target::MarketSearch(appid, query) => market::fetch(appid.as_deref(), Some(&query)).await,
 		Target::Market => market::fetch(None, None).await,

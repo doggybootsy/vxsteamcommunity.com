@@ -5,6 +5,7 @@ use crate::{
 	routes::{Browse, FileSection},
 	steam,
 	text::{group_digits, truncate},
+	thumbnail::{SMALL, workshop_image},
 };
 use futures_util::future::join;
 use serde::Deserialize;
@@ -150,15 +151,8 @@ fn apply_files(preview: &mut Preview, files: Files, author: Option<&str>, appid:
 		if submissions.iter().any(|item: &Submission| item.url == url) {
 			continue;
 		}
-		let image = worker::Url::parse(&file.preview_url)
-			.ok()
-			.filter(|url| {
-				url.scheme() == "https"
-					&& url.host_str().is_some_and(|host| {
-						host.ends_with(".steamusercontent.com") || host.ends_with(".steamstatic.com")
-					})
-			})
-			.map(|url| url.to_string());
+		let size = matches!(preview.section, "Screenshots" | "Artwork").then_some(SMALL);
+		let image = workshop_image(&file.preview_url, size);
 
 		let show_game = appid == 0 && !file.app_name.is_empty();
 		let workshop = preview.section == "Workshop";

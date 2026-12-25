@@ -17,7 +17,8 @@ pub(super) fn rows(parts: &mut Vec<Value>, items: &[Listing], length: usize, ext
 		let mut text = format!("**{}**", title_link(&item.name, &item.url));
 		let mut stats = Vec::new();
 		if let Some(price) = &item.price {
-			stats.push(format!("{}From {}", emojis::PRICE.optional(extra), escape_markdown(price)));
+			let label = if item.sold { "Sold for" } else { "From" };
+			stats.push(format!("{}{label} {}", emojis::PRICE.optional(extra), escape_markdown(price)));
 		}
 		if let Some(count) = item.orders {
 			let noun = if count == 1 { "listing" } else { "listings" };

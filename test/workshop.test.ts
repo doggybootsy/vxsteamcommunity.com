@@ -50,7 +50,7 @@ it.each([
 	expect(payload).toContain(filetype === 4 ? "[Screenshot]" : "[First & second]");
 	expect(payload).toContain("https://steamcommunity.com/sharedfiles/filedetails/?id=123");
 	expect(payload).toContain(filetype === 0 ? "1.2K subscribers" : "2.5K views");
-	expect(payload).toContain(image);
+	expect(payload).toContain(filetype === 2 || filetype === 4 ? image + "?imw=256&imh=256" : image);
 	expect(payload).toContain(OPEN + path);
 	expect(html).not.toMatch(/Friends only|Removed/);
 	if (!appid) {

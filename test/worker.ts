@@ -19,6 +19,31 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+// Exercise workerd's actual timers across multiple subrequests. A single slow
+// fetch would only exercise the shorter, per-request timeout.
+export function delaySteam(ms: number) {
+	const respond = globalThis.fetch;
+	const signals: Array<AbortSignal> = [];
+	vi.stubGlobal("fetch", async (request: Request, init: RequestInit) => {
+		if (init.signal) {
+			signals.push(init.signal);
+		}
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(resolve, ms);
+			init.signal?.addEventListener(
+				"abort",
+				() => {
+					clearTimeout(timer);
+					reject(new Error("Request aborted"));
+				},
+				{ once: true },
+			);
+		});
+		return respond(request, init);
+	});
+	return signals;
+}
+
 export const profile = "https://steamcommunity.com/id/Vendicated/";
 export const preview = "https://example.com/id/Vendicated/";
 
@@ -49,14 +74,15 @@ export function mockProfile(player: object | null, extras?: (url: URL) => Respon
 			return extras?.(url) ?? new Response(null, { status: 404 });
 		}
 		expect(url.hostname).toBe("api.steampowered.com");
-		expect(url.searchParams.get("key")).toBe("test-key");
+		expect(url.searchParams.has("key")).toBe(false);
+		expect(request.headers.get("x-webapi-key")).toBe("test-key");
 		if (url.pathname === "/ISteamUser/ResolveVanityURL/v1/") {
 			expect(url.searchParams.get("vanityurl")).toBe("Vendicated");
 			return Response.json({ response: player ? { success: 1, steamid: "765" } : { success: 42 } });
 		}
 		if (url.pathname === "/ISteamUser/GetPlayerSummaries/v2/") {
 			expect(url.searchParams.get("steamids")).toBe("765");
-			return Response.json({ response: { players: [player] } });
+			return Response.json({ response: { players: [{ steamid: "765", ...player }] } });
 		}
 		expect(url.searchParams.get("steamid")).toBe("765");
 		return extras?.(url) ?? new Response(null, { status: 403 });
@@ -109,8 +135,9 @@ export function mockCommunity({
 			url.pathname !== "/IForumsService/GetTopicDetails/v1/" &&
 			url.pathname !== "/ISteamUserStats/GetNumberOfCurrentPlayers/v1/";
 		expect(request.headers.has("cookie")).toBe(false);
-		expect(params.get("key")).toBe(api ? "test-key" : null);
-		expect(url.href.includes("test-key")).toBe(api);
+		expect(params.has("key")).toBe(false);
+		expect(url.href).not.toContain("test-key");
+		expect(request.headers.get("x-webapi-key")).toBe(api ? "test-key" : null);
 		expect(params.has("tracking")).toBe(false);
 		switch (url.origin + url.pathname) {
 			case "https://shared.fastly.steamstatic.com/red.png":
@@ -163,7 +190,12 @@ export function mockCommunity({
 				return Response.json({
 					response: {
 						players: [
-							{ personaname: "Ven", profileurl: profile, communityvisibilitystate: visibility },
+							{
+								steamid: "765",
+								personaname: "Ven",
+								profileurl: profile,
+								communityvisibilitystate: visibility,
+							},
 						],
 					},
 				});

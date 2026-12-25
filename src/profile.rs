@@ -10,8 +10,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 
-pub const VISIBILITY_SECONDS: u32 = 120;
-
 #[derive(Deserialize)]
 pub struct Badges {
 	pub player_level: Option<u32>,
@@ -172,8 +170,8 @@ pub struct Profile {
 	pub games: Vec<Game>,
 }
 
-pub async fn fetch(id: &str, key: &str) -> Result<Profile, String> {
-	let player = steam::player_summary(id, key, VISIBILITY_SECONDS).await?;
+pub async fn fetch(id: &str, key: &str) -> Result<Profile, steam::Error> {
+	let player = steam::get_player(id, key).await?;
 	let mut profile = Profile { player, ..Profile::default() };
 	if profile.player.communityvisibilitystate != Some(3) {
 		return Ok(profile);
@@ -283,24 +281,22 @@ impl Profile {
 		details
 	}
 
-	pub fn private(&self) -> bool {
-		matches!(self.player.communityvisibilitystate, Some(1 | 2))
-	}
-
 	pub fn playing(&self) -> Option<&str> {
 		self.player
 			.gameextrainfo
 			.as_deref()
-			.filter(|game| !self.private() && !game.is_empty())
+			.filter(|game| self.player.restriction().is_none() && !game.is_empty())
 	}
 
 	pub fn joined(&self) -> Option<u32> {
-		self.player.timecreated.filter(|&time| !self.private() && time > 0)
+		self.player
+			.timecreated
+			.filter(|&time| self.player.restriction().is_none() && time > 0)
 	}
 
 	pub fn description(&self) -> String {
-		if self.private() {
-			return "Private profile".to_owned();
+		if let Some(message) = self.player.restriction() {
+			return message.to_owned();
 		}
 
 		let mut details = Vec::new();

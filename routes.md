@@ -2,7 +2,7 @@
 
 Paths are relative to `https://vxsteamcommunity.com`. Replace `{user}` with either `id/{vanity}` or `profiles/{steamid64}`.
 
-**🟢 Full** means that Discord gets a layout with data specific to the linked page. **⚫ Redirect** opens Steam directly. The table assumes Steam makes the data public. Missing fields, privacy settings, rate limits, or Discord's 3,000-byte payload limit can reduce the preview. VX keeps the destination link when a lookup fails.
+**🟢 Full** means that Discord gets a layout with data specific to the linked page. **⚫ Redirect** opens Steam directly. The table assumes Steam makes the data public. Missing fields, privacy settings, rate limits, or Discord's 40-component and 3,000-byte limits can reduce the preview. VX keeps the destination link when a lookup fails.
 
 ## Community content
 
@@ -14,7 +14,9 @@ Paths are relative to `https://vxsteamcommunity.com`. Replace `{user}` with eith
 | `/workshop/`                                  | 🟢 Full | Trending public Workshop items across games.                                       |
 | `/workshop/browse/?appid={appid}`             | 🟢 Full | Matching Workshop items or collections, with links, thumbnails, and statistics.    |
 
-Workshop items, collections, screenshots, artwork, guides, and videos share the individual file layout. Available fields vary by file type.
+Individual screenshots and artwork show the title, creator, statistics, and formatted description above one large image at its original aspect ratio. When available, the game's icon appears to the right of the title. Browse pages use small thumbnails for each row. Workshop items, collections, guides, and videos can include a multi-image gallery.
+
+**Video files** use an inline gallery player for direct MP4, WebM, and MOV files on Steam's CDN. YouTube videos show a large poster and a YouTube button on the same Steam card.
 
 **Workshop lists** show up to three public entries. The default is the past week's trends. Browse links support `section=collections`, `searchtext`, `p`, `days`, `requiredtags[]`, and `excludedtags[]`. Public sorting options include `trend`, `mostrecent`, `toprated`, `mostsubscribed`, and `lastupdated`. Change notes also accept `p`.
 
@@ -53,6 +55,8 @@ Workshop items, collections, screenshots, artwork, guides, and videos share the 
 **Games** show up to three links and nine covers. Lifetime playtime appears only when Steam provides a complete breakdown. Otherwise the card samples titles alphabetically. **Friends** show aggregate statistics only. Friend identities and individual dates stay out of the preview.
 
 **Inventory** defaults to Steam Community (app 753, context 6). Steam uses a fragment to select an inventory, which browsers omit from HTTP requests. Pass `?appid=730&contextid=2`, for example, to select a game. VX restores `#730_2` when opening Steam. Apps 730, 440, 570, and 252490 default to context 2. Other games require a context. The count covers that inventory alone, with up to three distinct items from a request for twelve assets.
+
+If Steam rate-limits the inventory API or has a temporary outage, VX can show a labeled public profile showcase. A scoped link only shows featured items matching the requested app and context. Only unscoped links can include the public profile's overall item count. Private and confirmed-empty inventories skip this fallback.
 
 ## Games and hubs
 
@@ -103,22 +107,26 @@ Group discussions and announcements also accept `/gid/{groupid}/` in place of `/
 
 ## Community Market
 
-| Path                                          | Status  | Preview                                                                                    |
-| --------------------------------------------- | ------- | ------------------------------------------------------------------------------------------ |
-| `/market/`                                    | 🟢 Full | Popular items with links, thumbnails, starting prices, and listing counts.                 |
-| `/market/search`                              | 🟢 Full | Result count and matching items for `q` and optional `appid`.                              |
-| `/market/app/{appid}`                         | 🟢 Full | Popular items for the game.                                                                |
-| `/market/listings/{appid}/{market_hash_name}` | 🟢 Full | Game, item artwork, type, rarity, quality, lowest and median USD prices, and daily volume. |
+| Path                                                                           | Status  | Preview                                                                                    |
+| ------------------------------------------------------------------------------ | ------- | ------------------------------------------------------------------------------------------ |
+| `/market/`                                                                     | 🟢 Full | Recent sales with item links, thumbnails and sale prices.                                  |
+| `/market/search`                                                               | 🟢 Full | Result count and matching items for `q` and optional `appid`.                              |
+| `/market/app/{appid}`                                                          | 🟢 Full | Popular items for the game.                                                                |
+| `/market/listings/{appid}/{market_hash_name}`                                  | 🟢 Full | Game, item artwork, type, rarity, quality, lowest and median USD prices, and daily volume. |
+| `/market/listings/{appid}/{market_hash_name}?appid={appid}&detail={listingid}` | 🟢 Full | Selected offer with its asking price, plus the separate Market overview.                   |
 
-**Market results** show up to three grouped items. A successful empty search shows “No items found”. When Steam limits requests, the card keeps the search text or page summary. Listing metadata and prices are independent, so either can appear on its own.
+**Market results** show up to three items. Search links point to the group when Steam returns a representative variant for a group. A successful empty search shows “No items found”. Rate limits, unavailable data and malformed responses have separate messages.
+
+**Market listings** accept a URL-encoded name or a group ID such as `G18FD0320B8043003`. The optional `detail` value identifies a specific sell order. If the listings API fails, VX checks the public Steam page for matching results. VX checks the app, item and listing IDs before showing an asking price or CS2 wear and pattern details. An unavailable selection keeps its link and any verified group data. Listing metadata and prices can each appear independently.
 
 ## Redirects and URL handling
 
-| Path or condition                         | Status      | Behavior                                                   |
-| ----------------------------------------- | ----------- | ---------------------------------------------------------- |
-| `/login/…`, `/account/…`, `/tradeoffer/…` | ⚫ Redirect | Opens Steam directly.                                      |
-| Unsupported Workshop tabs or filters      | ⚫ Redirect | Includes subscriptions, favorites, and personalized feeds. |
-| Unrecognized Steam paths                  | ⚫ Redirect | Preserves the original path and query.                     |
+| Path or condition                                      | Status      | Behavior                                                                      |
+| ------------------------------------------------------ | ----------- | ----------------------------------------------------------------------------- |
+| `/login/…`, `/account/…`, `/tradeoffer/…`              | ⚫ Redirect | Opens Steam directly.                                                         |
+| Unsupported Workshop tabs or filters                   | ⚫ Redirect | Includes subscriptions, favorites, and personalized feeds.                    |
+| Missing or restricted files and failed profile lookups | ⚫ Redirect | Lets Steam handle the original destination without exposing upstream details. |
+| Unrecognized Steam paths                               | ⚫ Redirect | Preserves the original path and query.                                        |
 
 Repeated slashes and optional trailing slashes are accepted. Unrelated query parameters do not affect route matching. A fragment such as `#comments` stays in the browser and cannot supply a required `?id=` value.
 

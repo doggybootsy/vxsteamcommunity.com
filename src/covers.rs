@@ -1,4 +1,5 @@
-//! Recent activity thumbnails. Only public app IDs enter the image URL or cache key.
+//! Steam game icons and recent activity thumbnails.
+pub mod icon;
 use crate::{http, profile::Game, steam};
 use futures_util::{StreamExt, stream};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
@@ -8,6 +9,8 @@ use std::io::Cursor;
 use worker::{Cache, Context, Response, Result, Url};
 
 const MAX_GAMES: usize = 9;
+// Leave 300 ms of the route's three seconds to compose and encode the PNG.
+const DOWNLOAD_MS: u64 = 2_700;
 const SIZE: u32 = 204;
 const GAP: u32 = 6;
 
@@ -56,11 +59,13 @@ struct StoreResponse {
 #[derive(Deserialize)]
 struct StoreItem {
 	id: u32,
+	success: Option<u32>,
 	assets: Option<Assets>,
 }
 
 #[derive(Deserialize)]
 struct Assets {
+	community_icon: Option<String>,
 	asset_url_format: Option<String>,
 	library_capsule: Option<String>,
 	header: Option<String>,
@@ -76,7 +81,7 @@ impl Assets {
 	}
 }
 
-async fn cover_urls(ids: &[u32]) -> Option<Vec<String>> {
+async fn store_items(ids: &[u32]) -> Option<Vec<StoreItem>> {
 	let apps: Vec<_> = ids.iter().map(|id| json!({"appid": id})).collect();
 	let input = json!({
 		"ids": apps,
@@ -88,10 +93,14 @@ async fn cover_urls(ids: &[u32]) -> Option<Vec<String>> {
 	let data: StoreResponse = steam::request("IStoreBrowseService/GetItems/v1", &[("input_json", &input)], 3600)
 		.await
 		.ok()?;
+	Some(data.store_items)
+}
 
+async fn cover_urls(ids: &[u32]) -> Option<Vec<String>> {
+	let items = store_items(ids).await?;
 	// Steam can return items out of order or omit unavailable games.
 	let urls = ids.iter().filter_map(|id| {
-		let item = data.store_items.iter().find(|item| item.id == *id)?;
+		let item = items.iter().find(|item| item.id == *id)?;
 		item.assets.as_ref()?.cover_url()
 	});
 
@@ -99,8 +108,8 @@ async fn cover_urls(ids: &[u32]) -> Option<Vec<String>> {
 }
 
 async fn load_tile(url: String) -> Option<RgbaImage> {
-	let response = http::get(&url, json!({}), 86400).await.ok()?;
-	let bytes = http::bytes(response).await.ok()?;
+	let response = http::image(&url, 86400).await.ok()?;
+	let bytes = http::bytes_limited(response, 1024 * 1024).await.ok()?;
 
 	let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
 
@@ -205,27 +214,46 @@ pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
 
 	let key = format!("{}{}", url.origin().ascii_serialization(), url.path());
 	let cache = Cache::default();
-	if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
-		return Ok(hit);
-	}
+	let mut slots = vec![None; ids.len()];
+	let collect = async {
+		if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
+			return Some(Ok(hit));
+		}
+		let Some(urls) = cover_urls(&ids).await else {
+			return Some(Response::error("Steam artwork unavailable", 502));
+		};
 
-	let Some(urls) = cover_urls(&ids).await else {
-		return Response::error("Steam artwork unavailable", 502);
+		// Retain finished tiles in activity order even if an earlier image stalls.
+		let mut downloads = stream::iter(urls.into_iter().enumerate())
+			.map(|(index, url)| async move { (index, load_tile(url).await) })
+			.buffer_unordered(4);
+		while let Some((index, tile)) = downloads.next().await {
+			slots[index] = tile;
+		}
+		None
 	};
 
-	// Load up to four covers at once while preserving recent activity order.
-	let downloads = stream::iter(urls).map(load_tile).buffered(4);
-	let tiles: Vec<_> = downloads.filter_map(|tile| async move { tile }).collect().await;
+	match http::within(DOWNLOAD_MS, collect).await {
+		Ok(Some(response)) => return response,
+		Err(_) if slots.iter().all(Option::is_none) => return Response::error("Steam artwork unavailable", 504),
+		_ => {}
+	}
+	let tiles: Vec<_> = slots.into_iter().flatten().collect();
 
 	let Some(grid) = compose(&tiles) else {
 		return Response::error("No artwork available", 404);
 	};
 
+	let ttl = if tiles.len() == ids.len() { 86400 } else { 300 };
+	cached_png(grid, cache, key, context, ttl)
+}
+
+fn cached_png(image: RgbaImage, cache: Cache, key: String, context: &Context, ttl: u32) -> Result<Response> {
 	let mut bytes = Cursor::new(Vec::new());
-	grid.write_to(&mut bytes, ImageFormat::Png)
+	image
+		.write_to(&mut bytes, ImageFormat::Png)
 		.map_err(|err| worker::Error::RustError(err.to_string()))?;
 
-	let ttl = if tiles.len() == ids.len() { 86400 } else { 300 };
 	let mut response = Response::builder()
 		.with_header("Content-Type", "image/png")?
 		.with_header("Cache-Control", &format!("public, max-age={ttl}"))?

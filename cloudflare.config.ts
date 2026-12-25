@@ -8,6 +8,7 @@ export default defineConfig({
 		entrypoint: "./build/index.js",
 		observability: {
 			enabled: true,
+			redactQueryString: true,
 			logs: { enabled: true },
 			traces: { enabled: true, headSamplingRate: 0.05 },
 			issues: { enabled: true },

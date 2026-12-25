@@ -171,12 +171,51 @@ pub fn iso_date(timestamp: u32) -> String {
 }
 
 regexes! {
-	MARKDOWN = r"[\\*_~`|\[\]<>#]";
+	BALANCED_LABEL = r"^(?:[^\[\]]|\[[^\[\]]*\])*$";
+	DISCORD_TAG = r"(?i)^<(?:(?:@[!&]?|#)[0-9]+|a?:\w+:[0-9]+|/[^<>:\r\n]+:[0-9]+|(?:t|id|sound|https?|mailto):[^<>\s]+)>";
 	VISIBLE_TEXT = r"[^\s*_~|]";
 }
 
 pub fn escape_markdown(text: &str) -> String {
-	MARKDOWN.replace_all(text, r"\$0").into_owned()
+	escape_discord(text, false)
+}
+
+// Discord can display the backslash itself in a masked link. Only escape
+// punctuation that can start formatting in its current context.
+fn escape_discord(text: &str, linked: bool) -> String {
+	let safe_brackets = linked && !text.contains("](") && BALANCED_LABEL.is_match(text);
+	let escape_stars = !linked || text.matches('*').nth(1).is_some();
+	let escape_underscores = !linked || text.matches('_').nth(1).is_some();
+	let mut out = String::with_capacity(text.len());
+	let mut line_start = true;
+	for (i, ch) in text.char_indices() {
+		let rest = &text[i..];
+		let escape = match ch {
+			'\\' | '`' => true,
+			'[' | ']' => !safe_brackets,
+			'<' => DISCORD_TAG.is_match(rest),
+			'>' => !linked && line_start && (rest.starts_with("> ") || rest.starts_with(">>>")),
+			'#' => {
+				!linked
+					&& (line_start || text[..i].ends_with('-'))
+					&& (rest.starts_with("# ") || rest.starts_with("##"))
+			}
+			'|' | '~' => text[..i].ends_with(ch) || rest[1..].starts_with(ch),
+			'*' => escape_stars,
+			'_' => escape_underscores,
+			_ => false,
+		};
+		if escape {
+			out.push('\\');
+		}
+		out.push(ch);
+		if ch == '\n' || ch == '\r' {
+			line_start = true;
+		} else if !ch.is_whitespace() {
+			line_start = false;
+		}
+	}
+	out
 }
 
 /// Whether there is anything besides whitespace and markdown
@@ -196,7 +235,11 @@ regexes! {
 /// Discord doesn't render masked links that have emoji in their text, so emoji around the text are moved
 /// outside the link and any left inside are removed
 /// <https://github.com/discord/discord-api-docs/issues/6810>
-pub fn masked_link(text: &str, url: &str) -> String {
+pub fn title_link(text: &str, url: &str) -> String {
+	masked_link(text, url, |label| escape_discord(label, true))
+}
+
+fn masked_link(text: &str, url: &str, format_label: impl FnOnce(&str) -> String) -> String {
 	let label_start = LEADING_EMOJI.find(text).map_or(0, |found| found.end());
 	let (leading, rest) = text.split_at(label_start);
 
@@ -208,9 +251,11 @@ pub fn masked_link(text: &str, url: &str) -> String {
 
 	// Only emoji, so there is no text to mask the url with
 	if !has_visible_text(label) {
-		return format!("{text} <{url}>");
+		return format!("{} <{url}>", format_label(text));
 	}
 
+	// Removing an emoji can bring a closing bracket and '(' together.
+	let label = format_label(label);
 	format!("{leading}[{label}]({url}){trailing}")
 }
 
@@ -290,7 +335,7 @@ pub fn format_workshop_text(text: &str) -> String {
 
 		// Links around an image have no text left (or only leftover markdown), so drop them
 		if has_visible_text(label) {
-			masked_link(label, href.as_str())
+			masked_link(label, href.as_str(), str::to_owned)
 		} else {
 			String::new()
 		}
@@ -339,10 +384,38 @@ mod tests {
 	}
 
 	#[test]
+	fn keeps_literal_punctuation_in_links_and_headings() {
+		for title in ["Hey. Welcome to the tea <3", "C# | 1 < 2 > 0", "A ~ B #2", "<Mod> </3", "<:3 </Mod>"] {
+			assert_eq!(title_link(title, "u"), format!("[{title}](u)"));
+			assert_eq!(escape_markdown(title), title);
+		}
+		assert_eq!(title_link("player_one | eden* [v2]", "u"), "[player_one | eden* [v2]](u)");
+		assert_eq!(title_link("A | ||hidden|| <3", "u"), r"[A | \|\|hidden\|\| <3](u)");
+	}
+
+	#[test]
+	fn protects_discord_syntax_after_normalizing_label_text() {
+		for tag in [
+			"<@123>",
+			"<@&123>",
+			"<#123>",
+			"<:heart:123>",
+			"<a:wave:123>",
+			"</play song:123>",
+			"<t:123>",
+			"<https://example.org>",
+		] {
+			assert_eq!(title_link(tag, "u"), format!(r"[\{tag}](u)"));
+		}
+		assert_eq!(title_link("[x]🔥(other)", "u"), r"[\[x\](other)](u)");
+		assert_eq!(escape_markdown("# Title\n> quote\n~~x~~"), "\\# Title\n\\> quote\n\\~\\~x\\~\\~");
+	}
+
+	#[test]
 	fn moves_emoji_out_of_links() {
-		assert_eq!(masked_link("🔥 Cool 🎉 mod ❤️", "u"), "🔥 [Cool mod](u) ❤️");
-		assert_eq!(masked_link("🔥", "u"), "🔥 <u>");
-		assert_eq!(masked_link("Mod™ 2", "u"), "[Mod™ 2](u)");
+		assert_eq!(title_link("🔥 Cool 🎉 mod ❤️", "u"), "🔥 [Cool mod](u) ❤️");
+		assert_eq!(title_link("🔥", "u"), "🔥 <u>");
+		assert_eq!(title_link("Mod™ 2", "u"), "[Mod™ 2](u)");
 	}
 
 	#[test]

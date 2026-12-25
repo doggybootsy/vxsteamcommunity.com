@@ -7,7 +7,7 @@ mod listing;
 mod market;
 
 use super::{
-	ACTION_ROW, CONTAINER, MEDIA_GALLERY, SEPARATOR, illustrated_text, open_in_steam, text_display, title_link,
+	CONTAINER, MEDIA_GALLERY, SEPARATOR, action_row, illustrated_text, open_in_steam, text_display, title_link,
 };
 use crate::{
 	color::Tint,
@@ -203,7 +203,7 @@ fn details(preview: &Preview, page_url: &str, tint: Tint, length: usize, extra: 
 			parts.push(json!({ "type": SEPARATOR }));
 			parts.push(illustrated_text(text, covers.as_deref()));
 		}
-		Details::Listing(stats) => return listing::details(&section, &title, image, stats, extra),
+		Details::Listing(stats) => return listing::details(&section, &title, image, stats),
 		Details::Friends(data) => {
 			parts.push(list_heading());
 			friends::rows(&mut parts, data, length, extra);
@@ -320,10 +320,7 @@ pub fn community_container(
 	extra: Option<Tint>,
 ) -> Value {
 	let mut components = details(preview, page_url, tint, length, extra);
-	components.push(json!({
-		"type": ACTION_ROW,
-		"components": [open_in_steam(page_url, tint, url, extra.is_none())]
-	}));
+	components.push(action_row(vec![open_in_steam(page_url, tint, url, extra.is_none())]));
 
 	json!({ "type": CONTAINER, "accent_color": tint.rgb, "components": components })
 }
