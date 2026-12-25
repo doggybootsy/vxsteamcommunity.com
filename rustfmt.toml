@@ -1,0 +1,5 @@
+hard_tabs = true
+max_width = 115
+use_small_heuristics = "Max"
+chain_width = 72
+single_line_if_else_max_width = 60

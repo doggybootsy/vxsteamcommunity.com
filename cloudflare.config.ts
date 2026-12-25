@@ -13,6 +13,7 @@ export default defineConfig({
 			issues: { enabled: true },
 		},
 		env: {
+			ASSETS: bindings.assets(),
 			STEAM_API_KEY: bindings.secret(),
 		},
 	},

@@ -11,7 +11,8 @@ crate-type = ["cdylib"]
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 percent-encoding = "2.3.2"
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+quick-xml = { version = "0.42.0", features = ["serialize", "escape-html"] }
 regex = { version = "1", default-features = false, features = [
 	"std",
 	"unicode-bool",

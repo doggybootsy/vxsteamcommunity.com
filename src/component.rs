@@ -1,9 +1,14 @@
+mod community;
+pub use community::community_container;
+
 use crate::{
-	community::Preview,
+	color::Tint,
+	emojis::{self, Icon},
 	http,
-	steam::{Player, WorkshopItem},
+	page::Context,
+	profile::{Game, Profile, activity_heading, duration, lifetime},
+	steam::WorkshopItem,
 	text::{compact_number, escape_markdown, format_workshop_text, masked_link, truncate, utf16_len},
-	thumbnail::Thumbnail,
 };
 use futures_util::future::join_all;
 use regex::Regex;
@@ -43,9 +48,12 @@ fn parse_gif_size(header: &[u8]) -> Option<(u32, u32)> {
 
 /// Reads the size out of the gif's header, so the whole file doesn't need to be downloaded
 async fn get_gif_size(url: &str) -> Option<(u32, u32)> {
-	let response = http::get(url, json!({ "Range": "bytes=0-9" }), GIF_CACHE_SECONDS).await.ok()?;
+	let response = http::get(url, json!({ "Range": "bytes=0-9" }), GIF_CACHE_SECONDS)
+		.await
+		.ok()?;
 
-	parse_gif_size(&http::bytes(response).await.ok()?)
+	let header = http::bytes(response).await.ok()?;
+	parse_gif_size(&header)
 }
 
 pub async fn get_gallery(item: &WorkshopItem) -> Vec<GalleryImage> {
@@ -53,24 +61,38 @@ pub async fn get_gallery(item: &WorkshopItem) -> Vec<GalleryImage> {
 		.previews
 		.iter()
 		.filter(|preview| preview.preview_type == 0)
-		.filter_map(|preview| Some((preview, preview.url.as_deref().filter(|url| !url.is_empty())?)))
+		.filter_map(|preview| {
+			let url = preview.url.as_deref()?;
+			(!url.is_empty()).then_some((preview, url))
+		})
 		.collect();
+
 	previews.sort_by_key(|(preview, _)| preview.sortorder);
 	previews.truncate(MAX_GALLERY_ITEMS);
 
-	join_all(previews.into_iter().map(async |(preview, url)| {
+	let images = previews.into_iter().map(async |(preview, url)| {
 		let base = url.split(['?', '#']).next().unwrap_or(url);
 		let (width, height) = GALLERY_SIZE;
 		let url =
 			format!("{base}?imw={width}&imh={height}&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=true");
 
 		// Steam doesn't letterbox gifs, so they keep their own aspect ratio
-		let is_gif = preview.filename.as_ref().is_some_and(|name| name.to_lowercase().ends_with(".gif"));
-		let (width, height) = if is_gif { get_gif_size(&url).await.unwrap_or(GALLERY_SIZE) } else { GALLERY_SIZE };
+		let is_gif = preview
+			.filename
+			.as_ref()
+			.is_some_and(|name| name.to_lowercase().ends_with(".gif"));
 
-		GalleryImage { url, width, height, content_type: if is_gif { "image/gif" } else { "image/jpeg" } }
-	}))
-	.await
+		let (size, content_type) = if is_gif {
+			(get_gif_size(&url).await.unwrap_or(GALLERY_SIZE), "image/gif")
+		} else {
+			(GALLERY_SIZE, "image/jpeg")
+		};
+
+		let (width, height) = size;
+		GalleryImage { url, width, height, content_type }
+	});
+
+	join_all(images).await
 }
 
 fn text_display(content: String) -> Value {
@@ -82,10 +104,12 @@ fn title_link(title: &str, url: &str) -> String {
 	// Keep escaping unmatched brackets and potential link destinations.
 	static LABEL: LazyLock<Regex> =
 		LazyLock::new(|| Regex::new(r"^(?:[^\[\]]|\[[^\[\]]*\])*$").expect("regex should be valid"));
+
 	let mut label = escape_markdown(title);
 	if title.contains('[') && !title.contains("](") && LABEL.is_match(title) {
 		label = label.replace(r"\[", "[").replace(r"\]", "]");
 	}
+
 	masked_link(&label, url)
 }
 
@@ -93,8 +117,29 @@ fn separator() -> Value {
 	json!({ "type": SEPARATOR, "divider": true, "spacing": LARGE_SPACING })
 }
 
-fn link_button(label: &str, emoji: &str, url: &str) -> Value {
-	json!({ "type": BUTTON, "style": LINK_BUTTON, "label": label, "emoji": { "name": emoji }, "url": url })
+// Discord link buttons need a supported URL scheme. The same-origin launch page
+// hands the destination to Steam and offers an HTTPS fallback.
+fn link_button(page_url: &str, tint: Tint, label: &str, icon: Icon, destination: &str) -> Value {
+	let page = worker::Url::parse(page_url).expect("parsed request URL");
+	let origin = page.origin().ascii_serialization();
+	let path = destination
+		.strip_prefix("https://steamcommunity.com/")
+		.expect("Steam Community destination");
+	let url = format!("{origin}/open/{path}");
+
+	json!({ "type": BUTTON, "style": LINK_BUTTON, "label": label, "emoji": icon.button(tint), "url": url })
+}
+
+fn open_in_steam(page_url: &str, tint: Tint, destination: &str, compact: bool) -> Value {
+	let shortened;
+	let url = if compact && destination.contains('?') {
+		shortened = crate::routes::compact_destination(destination);
+		&shortened
+	} else {
+		destination
+	};
+
+	link_button(page_url, tint, "Open in Steam", emojis::OPEN, url)
 }
 
 /// Every section of the description, each with a separator before it
@@ -123,45 +168,80 @@ fn description_components(description: &str, max_length: usize) -> Vec<Value> {
 	components
 }
 
+fn workshop_stats(item: &WorkshopItem, tint: Tint, extra: Option<Tint>) -> String {
+	let mut stats = match item.kind() {
+		Some(kind) => {
+			format!(
+				"-# {}{kind} • {}{} views",
+				emojis::section_prefix(kind, tint),
+				emojis::VIEWS.optional(extra),
+				compact_number(item.views)
+			)
+		}
+		None => {
+			format!("-# {}{} subscribers", emojis::SUBSCRIBERS.prefix(tint), compact_number(item.subscriptions))
+		}
+	};
+
+	stats += &format!(" • {}{} favorites", emojis::FAVORITES.prefix(tint), compact_number(item.favorited));
+
+	if let Some(votes) = &item.vote_data {
+		let total = votes.votes_up + votes.votes_down;
+		if total > 0 {
+			let positive = (votes.votes_up as f64 / total as f64 * 100.0).round();
+			stats += &format!(" • {}{positive}% positive", emojis::POSITIVE.optional(extra));
+		}
+	}
+
+	stats
+}
+
+fn creator_items_url(item: &WorkshopItem) -> String {
+	let profile = format!("https://steamcommunity.com/profiles/{}", item.creator);
+	let section = match item.file_type {
+		3 => "images",
+		4 | 14 => "videos",
+		5 => "screenshots",
+		9 | 10 => return format!("{profile}/myworkshopfiles/?section=guides"),
+		_ => "myworkshopfiles",
+	};
+
+	let app_filter = item
+		.consumer_appid
+		.or(item.consumer_app_id)
+		.filter(|&id| id != 0)
+		.map_or(String::new(), |id| format!("?appid={id}"));
+
+	format!("{profile}/{section}/{app_filter}")
+}
+
 /// Builds the container for a component embed. Discord fills in ids and the rest of the media by itself,
 /// and has a tight size limit, so those and any defaults are left out
 pub fn create_container(
-	item: &WorkshopItem,
-	creator: &Player,
-	thumbnail: Option<&Thumbnail>,
-	gallery: &[GalleryImage],
-	color: u32,
-	item_id: &str,
+	context: &Context,
+	tint: Tint,
 	max_description_length: usize,
+	extra: Option<Tint>,
 ) -> Value {
+	let Context { item, creator, thumbnail, gallery, item_id, page_url, .. } = *context;
 	let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}");
 
-	let mut byline = format!("by {}", masked_link(&escape_markdown(&creator.personaname), &creator.profileurl));
+	let author = masked_link(&escape_markdown(&creator.personaname), &creator.profileurl);
+	let mut byline = format!("by {author}");
 	if let Some(app_name) = item.app_name.as_deref().filter(|name| !name.is_empty()) {
 		byline += &format!(" for **{}**", escape_markdown(app_name));
 	}
 
-	let mut stats = match item.kind() {
-		Some(kind) => format!("-# {kind} • {} views", compact_number(item.views)),
-		None => format!("-# {} subscribers", compact_number(item.subscriptions)),
-	};
-	stats += &format!(" • {} favorites", compact_number(item.favorited));
-	if let Some(votes) = &item.vote_data {
-		let total = votes.votes_up + votes.votes_down;
-		if total > 0 {
-			stats += &format!(" • {}% positive", (votes.votes_up as f64 / total as f64 * 100.0).round());
-		}
-	}
-
-	let header =
-		vec![text_display(format!("## {}\n{byline}", title_link(&item.title, &url))), text_display(stats)];
+	let title = title_link(&item.title, &url);
+	let stats = workshop_stats(item, tint, extra);
+	let header = vec![text_display(format!("## {title}\n{byline}")), text_display(stats)];
 
 	// Sections require an accessory, so without a thumbnail the text goes straight into the container
 	let mut components = match thumbnail {
 		Some(thumbnail) => vec![json!({
 			"type": SECTION,
 			"components": header,
-			"accessory": { "type": THUMBNAIL, "media": { "url": thumbnail.url }, "description": item.title }
+			"accessory": { "type": THUMBNAIL, "media": { "url": thumbnail.url } }
 		})],
 		None => header,
 	};
@@ -171,95 +251,144 @@ pub fn create_container(
 	if !gallery.is_empty() {
 		let items: Vec<_> = gallery
 			.iter()
-			.map(|image| json!({ "media": { "url": image.url }, "description": item.title }))
+			.map(|image| json!({ "media": { "url": image.url } }))
 			.collect();
 		components.push(json!({ "type": MEDIA_GALLERY, "items": items }));
 	}
 
-	let mut footer = format!("-# Updated <t:{}:R> • Posted <t:{}:D>", item.time_updated, item.time_created);
+	let mut footer = format!(
+		"-# {}Updated <t:{}:R> • {}Posted <t:{}:D>",
+		emojis::UPDATED.optional(extra),
+		item.time_updated,
+		emojis::CALENDAR.optional(extra),
+		item.time_created
+	);
 	if !item.tags.is_empty() {
 		let tags: Vec<_> = item.tags.iter().map(|tag| escape_markdown(tag.name())).collect();
-		footer = format!("-# 🏷️ {}\n{footer}", tags.join(" • "));
+		let icon = if tags.len() == 1 { emojis::TAG } else { emojis::TAGS };
+		footer = format!("-# {}{}\n{footer}", icon.prefix(tint), tags.join(" • "));
 	}
 
-	let app_filter = item
-		.consumer_appid
-		.or(item.consumer_app_id)
-		.filter(|&id| id != 0)
-		.map_or(String::new(), |id| format!("?appid={id}"));
-
-	let mut buttons = vec![link_button("View on Steam", "🔗", &url)];
+	let mut buttons = vec![open_in_steam(page_url, tint, context.steam_url, extra.is_none())];
 	if item.kind().is_none() {
 		buttons.push(link_button(
+			page_url,
+			tint,
 			"Changelog",
-			"📝",
+			emojis::CHANGELOG,
 			&format!("https://steamcommunity.com/sharedfiles/filedetails/changelog/{item_id}"),
 		));
 	}
-	let section = match item.file_type {
-		3 => "images",
-		4 | 14 => "videos",
-		5 => "screenshots",
-		9 | 10 => "myworkshopfiles/?section=guides",
-		_ => "myworkshopfiles",
-	};
-	let more = if section.contains('?') {
-		format!("https://steamcommunity.com/profiles/{}/{section}", item.creator)
-	} else {
-		format!("https://steamcommunity.com/profiles/{}/{section}/{app_filter}", item.creator)
-	};
-	buttons.push(link_button("More by creator", "🧰", &more));
+
+	let more = creator_items_url(item);
+	buttons.push(link_button(page_url, tint, "More by creator", emojis::USER, &more));
+
 	components.extend([separator(), text_display(footer), json!({ "type": ACTION_ROW, "components": buttons })]);
 
-	json!({ "type": CONTAINER, "accent_color": color, "components": components })
+	json!({ "type": CONTAINER, "accent_color": tint.rgb, "components": components })
 }
 
-pub fn community_container(preview: &Preview, url: &str, color: u32, length: usize) -> Value {
-	let heading = format!("-# Steam • {}\n## {}", preview.section, escape_markdown(&preview.title));
-	let mut components = vec![match &preview.image {
-		Some(image) => json!({
+fn illustrated_text(content: String, image: Option<&str>) -> Value {
+	match image.filter(|url| !url.is_empty()) {
+		Some(url) => json!({
 			"type": SECTION,
-			"components": [text_display(heading)],
-			"accessory": { "type": THUMBNAIL, "media": { "url": image }, "description": preview.title }
+			"components": [text_display(content)],
+			"accessory": { "type": THUMBNAIL, "media": { "url": url } }
 		}),
-		None => text_display(heading),
-	}];
-	if length > 0 && !preview.description.is_empty() {
-		components.push(text_display(escape_markdown(&truncate(&preview.description, length))));
+		None => text_display(content),
 	}
-	components.push(json!({
-		"type": ACTION_ROW,
-		"components": [link_button("View on Steam", "🔗", url)]
-	}));
-	json!({ "type": CONTAINER, "accent_color": color, "components": components })
 }
 
-pub fn profile_container(player: &Player, url: &str, color: u32) -> Value {
-	let mut text = format!("## {}", title_link(&player.personaname, url));
-	if let Some(game) = player.gameextrainfo.as_deref().filter(|game| !game.is_empty()) {
-		text += &format!("\nPlaying **{}**", escape_markdown(game));
-	}
-	if let Some(created) = player.timecreated.filter(|&time| time > 0) {
-		text += &format!("\n-# Member since <t:{created}:D>");
+fn compact_activity(games: &[Game], limit: usize, thumbnail: Option<&str>, tint: Tint) -> Value {
+	let mut text = emojis::ACTIVITY.prefix(tint) + &activity_heading(games);
+
+	for game in games.iter().take(limit) {
+		let url = format!("https://store.steampowered.com/app/{}/", game.appid);
+		let link = title_link(&truncate(&game.name, 42), &url);
+		let played = duration(u64::from(game.playtime_2weeks));
+		text += &format!("\n{link} — {played}");
+
+		if let Some(total) = game.playtime_forever.filter(|&total| total >= game.playtime_2weeks) {
+			text += &format!(" · {} total", lifetime(u64::from(total)));
+		}
 	}
 
-	let header = match player.avatarfull.as_deref().filter(|url| !url.is_empty()) {
-		Some(avatar) => json!({
-			"type": SECTION,
-			"components": [text_display(text)],
-			"accessory": { "type": THUMBNAIL, "media": { "url": avatar }, "description": player.personaname }
-		}),
-		None => text_display(text),
-	};
+	illustrated_text(text, thumbnail)
+}
 
-	json!({
-		"type": CONTAINER,
-		"accent_color": color,
-		"components": [
-			header,
-			{ "type": ACTION_ROW, "components": [link_button("View profile on Steam", "🔗", url)] }
-		]
-	})
+pub fn profile_container(
+	profile: &Profile,
+	page_url: &str,
+	url: &str,
+	game_limit: usize,
+	bio_limit: usize,
+	artwork: bool,
+	extra: Option<Tint>,
+) -> Value {
+	let tint = profile.tint;
+	let player = &profile.player;
+	let flag = profile.flag().map_or(String::new(), |flag| format!("{flag} "));
+	let mut heading = format!("## {flag}{}", title_link(&player.personaname, url));
+
+	if let Some(name) = profile.vanity() {
+		heading += &format!("\n-# {}", escape_markdown(name));
+	}
+
+	if profile.private() {
+		heading += &format!("\n{}Private profile", emojis::PRIVATE.optional(extra));
+	} else if let Some(game) = profile.playing() {
+		let name = escape_markdown(&truncate(game, 80));
+		heading += &format!("\n{}Playing **{name}**", emojis::PLAYING.optional(extra));
+	}
+
+	let stats = profile.stats(&emojis::MEDAL.prefix(tint), extra);
+	if !stats.is_empty() {
+		heading += &format!("\n{}", stats.join(" • "));
+	}
+
+	let library = profile.library_stats(extra);
+	if !library.is_empty() {
+		heading += &format!("\n-# {}", library.join(" • "));
+	}
+
+	let mut components = vec![illustrated_text(heading, player.avatarfull.as_deref())];
+	if let Some(bio) = profile.bio.as_ref().filter(|_| bio_limit > 0) {
+		let summary = escape_markdown(&truncate(bio, bio_limit));
+		components.push(text_display(format!("> {summary}")));
+	}
+
+	if !profile.games.is_empty() && game_limit > 0 {
+		components.push(json!({ "type": SEPARATOR }));
+
+		let page = worker::Url::parse(page_url).expect("parsed request URL");
+		let thumbnail = crate::covers::thumbnail(&page.origin().ascii_serialization(), &profile.games);
+
+		components.push(compact_activity(&profile.games, game_limit, thumbnail.as_deref(), tint));
+	}
+
+	if let Some(created) = profile.joined() {
+		components.push(json!({ "type": SEPARATOR }));
+		let calendar = emojis::CALENDAR.optional(extra);
+		components.push(text_display(format!("-# {calendar}Member since <t:{created}:R>")));
+	}
+
+	if let Some(background) = profile.background.as_ref().filter(|_| artwork) {
+		components.push(json!({
+			"type": MEDIA_GALLERY,
+			"items": [{ "media": { "url": background }, "description": "Steam profile background" }]
+		}));
+	}
+
+	let mut buttons = vec![open_in_steam(page_url, tint, url, false)];
+	if !profile.private() {
+		buttons.push(link_button(page_url, tint, "Games", emojis::GAMES, &format!("{url}games/")));
+		buttons.push(link_button(page_url, tint, "Inventory", emojis::INVENTORY, &format!("{url}inventory/")));
+		buttons.push(link_button(page_url, tint, "Workshop", emojis::WORKSHOP, &format!("{url}myworkshopfiles/")));
+	}
+
+	components.push(json!({ "type": ACTION_ROW, "components": buttons }));
+
+	json!({ "type": CONTAINER, "accent_color": tint.rgb, "components": components })
 }
 
 #[cfg(test)]

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" style="--tint: {{tint}}">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="theme-color" content="{{tint}}" />
+		<meta name="referrer" content="no-referrer" />
+		<meta name="robots" content="noindex" />
+		<title>Open in Steam</title>
+		<style>
+			body {
+				margin: 0;
+				min-height: 100vh;
+				display: grid;
+				place-items: center;
+				background: color-mix(in srgb, var(--tint) 5%, #101217);
+				color: color-mix(in srgb, var(--tint) 20%, white);
+				font:
+					16px/1.6 system-ui,
+					sans-serif;
+			}
+
+			main {
+				padding: 24px;
+			}
+
+			h1 {
+				line-height: 1.2;
+			}
+
+			p {
+				color: color-mix(in srgb, var(--tint) 48%, white);
+			}
+
+			nav {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 20px;
+				align-items: center;
+			}
+
+			a {
+				color: color-mix(in srgb, var(--tint) 82%, white);
+				text-underline-offset: 4px;
+			}
+
+			#steam {
+				padding: 10px 18px;
+				background: color-mix(in srgb, var(--tint) 82%, white);
+				color: #101217;
+				border-radius: 8px;
+				text-decoration: none;
+				font-weight: 600;
+			}
+		</style>
+	</head>
+	<body>
+		<main>
+			<h1>Opening Steam…</h1>
+			<p>If Steam doesn't open, try again or continue in your browser.</p>
+			<nav>
+				<a id="steam" href="steam://openurl/{{destination}}">Open in Steam</a>
+				<a href="{{destination}}">Continue in browser</a>
+			</nav>
+		</main>
+		<script>
+			document.getElementById("steam").click();
+		</script>
+	</body>
+</html>

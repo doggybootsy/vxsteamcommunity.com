@@ -14,8 +14,11 @@ pub struct WorkshopItem {
 	pub creator: String,
 	pub consumer_app_id: Option<u64>,
 	pub consumer_appid: Option<u64>,
+	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
 	pub app_name: Option<String>,
+	#[serde(deserialize_with = "crate::text::steam_text")]
 	pub title: String,
+	#[serde(deserialize_with = "crate::text::steam_text")]
 	pub file_description: String,
 	pub time_created: u32,
 	pub time_updated: u32,
@@ -43,13 +46,18 @@ impl WorkshopItem {
 
 #[derive(Deserialize)]
 pub struct Tag {
+	#[serde(deserialize_with = "crate::text::steam_text")]
 	tag: String,
+	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
 	display_name: Option<String>,
 }
 
 impl Tag {
 	pub fn name(&self) -> &str {
-		self.display_name.as_deref().filter(|name| !name.is_empty()).unwrap_or(&self.tag)
+		self.display_name
+			.as_deref()
+			.filter(|name| !name.is_empty())
+			.unwrap_or(&self.tag)
 	}
 }
 
@@ -71,13 +79,17 @@ pub struct Preview {
 	pub preview_type: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Player {
+	#[serde(deserialize_with = "crate::text::steam_text")]
 	pub personaname: String,
 	pub profileurl: String,
 	pub avatarfull: Option<String>,
+	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
 	pub gameextrainfo: Option<String>,
 	pub timecreated: Option<u32>,
+	pub communityvisibilitystate: Option<u8>,
+	pub loccountrycode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,21 +113,30 @@ struct PlayerResponse {
 	players: Vec<Player>,
 }
 
-async fn request<T: DeserializeOwned>(
+pub(crate) async fn request<T: DeserializeOwned>(
 	path: &str,
 	params: &[(&str, &str)],
 	cache_seconds: u32,
 ) -> Result<T, String> {
-	let mut url =
-		worker::Url::parse(&format!("https://api.steampowered.com/{path}/")).map_err(|_| "Invalid API path")?;
+	let data: Envelope<T> = api(path, params, cache_seconds).await?;
+	Ok(data.response)
+}
+
+pub(crate) async fn api<T: DeserializeOwned>(
+	path: &str,
+	params: &[(&str, &str)],
+	cache_seconds: u32,
+) -> Result<T, String> {
+	let endpoint = format!("https://api.steampowered.com/{path}/");
+	let mut url = worker::Url::parse(&endpoint).map_err(|_| "Invalid API path")?;
 	url.query_pairs_mut().extend_pairs(params);
-	let response =
-		http::get(url.as_str(), json!({}), cache_seconds).await.map_err(|error| format!("{path}: {error}"))?;
+
+	let response = http::get(url.as_str(), json!({}), cache_seconds)
+		.await
+		.map_err(|error| format!("{path}: {error}"))?;
 	let body = http::bytes(response).await?;
 
-	serde_json::from_slice::<Envelope<T>>(&body)
-		.map(|envelope| envelope.response)
-		.map_err(|error| format!("{path}: {error}"))
+	serde_json::from_slice(&body).map_err(|error| format!("{path}: {error}"))
 }
 
 pub async fn get_workshop_item(id: &str, api_key: &str) -> Result<WorkshopItem, String> {
@@ -131,7 +152,12 @@ pub async fn get_workshop_item(id: &str, api_key: &str) -> Result<WorkshopItem, 
 		ITEM_CACHE_SECONDS,
 	)
 	.await?;
-	let mut item = response.publishedfiledetails.into_iter().next().ok_or("Steam returned no workshop item")?;
+
+	let mut item = response
+		.publishedfiledetails
+		.into_iter()
+		.next()
+		.ok_or("Steam returned no workshop item")?;
 
 	// Steam still returns an entry for items that don't exist, 1 is the only successful result
 	if item.result != 1 {
@@ -141,20 +167,23 @@ pub async fn get_workshop_item(id: &str, api_key: &str) -> Result<WorkshopItem, 
 	if item.title.trim().is_empty() {
 		item.title = item.kind().unwrap_or("Workshop item").to_owned();
 	}
+
 	Ok(item)
 }
 
 pub async fn get_player(id: &str, api_key: &str) -> Result<Player, String> {
-	let response: PlayerResponse =
-		request("ISteamUser/GetPlayerSummaries/v2", &[("key", api_key), ("steamids", id)], PLAYER_CACHE_SECONDS)
-			.await?;
-
-	response.players.into_iter().next().ok_or_else(|| format!("Steam returned no player for {id}"))
+	player_summary(id, api_key, PLAYER_CACHE_SECONDS).await
 }
 
-pub async fn get_profile(name: &str, api_key: &str) -> Result<Player, String> {
-	let id = resolve_vanity(name, 1, api_key).await?;
-	get_player(&id, api_key).await
+pub async fn player_summary(id: &str, api_key: &str, ttl: u32) -> Result<Player, String> {
+	let response: PlayerResponse =
+		request("ISteamUser/GetPlayerSummaries/v2", &[("key", api_key), ("steamids", id)], ttl).await?;
+
+	response
+		.players
+		.into_iter()
+		.next()
+		.ok_or_else(|| format!("Steam returned no player for {id}"))
 }
 
 pub async fn resolve_vanity(name: &str, kind: u8, api_key: &str) -> Result<String, String> {
@@ -164,6 +193,7 @@ pub async fn resolve_vanity(name: &str, kind: u8, api_key: &str) -> Result<Strin
 		PLAYER_CACHE_SECONDS,
 	)
 	.await?;
+
 	response
 		.steamid
 		.filter(|id| response.success == 1 && id.parse::<u64>().is_ok())
@@ -171,5 +201,8 @@ pub async fn resolve_vanity(name: &str, kind: u8, api_key: &str) -> Result<Strin
 }
 
 pub async fn unified<T: DeserializeOwned>(path: &str, input: serde_json::Value, key: &str) -> Result<T, String> {
-	request(path, &[("input_json", &input.to_string()), ("key", key)], ITEM_CACHE_SECONDS).await
+	let input_json = input.to_string();
+	let params = [("input_json", input_json.as_str()), ("key", key)];
+
+	request(path, &params, ITEM_CACHE_SECONDS).await
 }

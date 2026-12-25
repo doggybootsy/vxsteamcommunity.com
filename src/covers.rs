@@ -1,0 +1,289 @@
+//! Recent activity thumbnails. Only public app IDs enter the image URL or cache key.
+use crate::{http, profile::Game, steam};
+use futures_util::{StreamExt, stream};
+use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use serde::Deserialize;
+use serde_json::json;
+use std::io::Cursor;
+use worker::{Cache, Context, Response, Result, Url};
+
+const MAX_GAMES: usize = 9;
+const SIZE: u32 = 204;
+const GAP: u32 = 6;
+
+pub fn thumbnail(origin: &str, games: &[Game]) -> Option<String> {
+	let mut ids = Vec::new();
+
+	for game in games {
+		if !ids.contains(&game.appid) {
+			ids.push(game.appid);
+		}
+
+		if ids.len() == MAX_GAMES {
+			break;
+		}
+	}
+
+	if ids.is_empty() {
+		return None;
+	}
+
+	let list = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+	Some(format!("{origin}/covers/{list}.png"))
+}
+
+fn parse_ids(path: &str) -> Option<Vec<u32>> {
+	let list = path.strip_prefix("/covers/")?.strip_suffix(".png")?;
+	let mut ids = Vec::new();
+
+	for token in list.split(',') {
+		let id = token.parse::<u32>().ok()?;
+		if id == 0 || token != id.to_string() || ids.contains(&id) || ids.len() == MAX_GAMES {
+			return None;
+		}
+
+		ids.push(id);
+	}
+
+	Some(ids)
+}
+
+#[derive(Deserialize)]
+struct StoreResponse {
+	store_items: Vec<StoreItem>,
+}
+
+#[derive(Deserialize)]
+struct StoreItem {
+	id: u32,
+	assets: Option<Assets>,
+}
+
+#[derive(Deserialize)]
+struct Assets {
+	asset_url_format: Option<String>,
+	library_capsule: Option<String>,
+	header: Option<String>,
+}
+
+impl Assets {
+	fn cover_url(&self) -> Option<String> {
+		let capsule = self.library_capsule.as_deref().filter(|name| !name.is_empty());
+		let filename = capsule.or(self.header.as_deref())?;
+		let path = self.asset_url_format.as_ref()?.replace("${FILENAME}", filename);
+
+		Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/{path}"))
+	}
+}
+
+async fn cover_urls(ids: &[u32]) -> Option<Vec<String>> {
+	let apps: Vec<_> = ids.iter().map(|id| json!({"appid": id})).collect();
+	let input = json!({
+		"ids": apps,
+		"context": { "language": "english", "country_code": "US" },
+		"data_request": { "include_assets": true }
+	})
+	.to_string();
+
+	let data: StoreResponse = steam::request("IStoreBrowseService/GetItems/v1", &[("input_json", &input)], 3600)
+		.await
+		.ok()?;
+
+	// Steam can return items out of order or omit unavailable games.
+	let urls = ids.iter().filter_map(|id| {
+		let item = data.store_items.iter().find(|item| item.id == *id)?;
+		item.assets.as_ref()?.cover_url()
+	});
+
+	Some(urls.collect())
+}
+
+async fn load_tile(url: String) -> Option<RgbaImage> {
+	let response = http::get(&url, json!({}), 86400).await.ok()?;
+	let bytes = http::bytes(response).await.ok()?;
+
+	let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+
+	let mut limits = Limits::default();
+	limits.max_image_width = Some(2048);
+	limits.max_image_height = Some(2048);
+	limits.max_alloc = Some(24 * 1024 * 1024);
+	reader.limits(limits);
+
+	// Keep only small tiles between downloads, even for a nine-game profile.
+	let image = reader.decode().ok()?;
+	let tile = image.thumbnail(SIZE, SIZE * 3 / 2);
+	Some(tile.to_rgba8())
+}
+
+// Titles tend to be high-contrast lettering near either edge of a portrait cover.
+// Keep the busier edge in frame when cropping to a square.
+fn crop_top(image: &RgbaImage, excess: u32) -> u32 {
+	if excess < 10 {
+		return excess / 2;
+	}
+
+	let band_height = excess * 2 / 3;
+	let contrast = |start| {
+		let mut score = 0u32;
+		for y in start..start + band_height {
+			for x in (2..image.width()).step_by(2) {
+				let a = image.get_pixel(x - 2, y);
+				let b = image.get_pixel(x, y);
+				let delta = (0..3).map(|i| u32::from(a[i].abs_diff(b[i]))).sum::<u32>() / 3;
+				score += delta * delta;
+			}
+		}
+		score
+	};
+
+	let top = contrast(0);
+	let bottom = contrast(image.height() - band_height);
+
+	if top > bottom + bottom / 4 {
+		excess / 6
+	} else if bottom > top + top / 4 {
+		excess - excess / 10
+	} else {
+		excess / 2
+	}
+}
+
+fn draw_tile(grid: &mut RgbaImage, image: &RgbaImage, left: u32, top: u32, width: u32, height: u32) {
+	let (w, h) = image.dimensions();
+	let crop_w = w.min((h * width / height).max(1));
+	let crop_h = h.min((w * height / width).max(1));
+	let crop_x = (w - crop_w) / 2;
+	let crop_y = crop_top(image, h - crop_h);
+
+	let crop = image::imageops::crop_imm(image, crop_x, crop_y, crop_w, crop_h);
+	let tile = image::imageops::thumbnail(&*crop, width, height);
+
+	let radius = width / 8;
+	for (x, y, pixel) in tile.enumerate_pixels() {
+		let dx = radius.saturating_sub(x.min(width - x - 1));
+		let dy = radius.saturating_sub(y.min(height - y - 1));
+		if dx * dx + dy * dy <= radius * radius {
+			grid.put_pixel(left + x, top + y, *pixel);
+		}
+	}
+}
+
+fn compose(tiles: &[RgbaImage]) -> Option<RgbaImage> {
+	let count = tiles.len() as u32;
+	let cols = match count {
+		1 => 1,
+		2..=4 => 2,
+		5..=9 => 3,
+		_ => return None,
+	};
+
+	let rows = count.div_ceil(cols);
+	let width = (SIZE + GAP) / cols - GAP;
+	let height = ((SIZE + GAP) / rows - GAP).min(width * 3 / 2);
+
+	let mut grid = RgbaImage::new(SIZE, SIZE);
+
+	for (i, image) in tiles.iter().enumerate() {
+		let row = i as u32 / cols;
+		let col = i as u32 % cols;
+		let in_row = cols.min(count - row * cols);
+
+		let left = (SIZE + GAP - in_row * (width + GAP)) / 2 + col * (width + GAP);
+		let top = (SIZE + GAP - rows * (height + GAP)) / 2 + row * (height + GAP);
+
+		draw_tile(&mut grid, image, left, top, width, height);
+	}
+
+	Some(grid)
+}
+
+pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
+	let Some(ids) = parse_ids(url.path()) else {
+		return Response::error("Invalid cover IDs", 400);
+	};
+
+	let key = format!("{}{}", url.origin().ascii_serialization(), url.path());
+	let cache = Cache::default();
+	if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
+		return Ok(hit);
+	}
+
+	let Some(urls) = cover_urls(&ids).await else {
+		return Response::error("Steam artwork unavailable", 502);
+	};
+
+	// Load up to four covers at once while preserving recent activity order.
+	let downloads = stream::iter(urls).map(load_tile).buffered(4);
+	let tiles: Vec<_> = downloads.filter_map(|tile| async move { tile }).collect().await;
+
+	let Some(grid) = compose(&tiles) else {
+		return Response::error("No artwork available", 404);
+	};
+
+	let mut bytes = Cursor::new(Vec::new());
+	grid.write_to(&mut bytes, ImageFormat::Png)
+		.map_err(|err| worker::Error::RustError(err.to_string()))?;
+
+	let ttl = if tiles.len() == ids.len() { 86400 } else { 300 };
+	let mut response = Response::builder()
+		.with_header("Content-Type", "image/png")?
+		.with_header("Cache-Control", &format!("public, max-age={ttl}"))?
+		.fixed(bytes.into_inner());
+
+	if let Ok(copy) = response.cloned() {
+		context.wait_until(async move {
+			let _ = cache.put(key, copy).await;
+		});
+	}
+
+	Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use image::Rgba;
+
+	#[test]
+	fn grids_preserve_order_and_center_partial_rows() {
+		let tiles: Vec<_> = (1..=9)
+			.map(|id| RgbaImage::from_pixel(40, 60, Rgba([id * 20, 0, 0, 255])))
+			.collect();
+		assert!(compose(&[]).is_none());
+		for n in 1..=9 {
+			let grid = compose(&tiles[..n]).unwrap();
+			assert_eq!(grid.dimensions(), (204, 204));
+			assert_eq!(grid.get_pixel(0, 0)[3], 0);
+			let cols = match n {
+				1 => 1,
+				2..=4 => 2,
+				_ => 3,
+			};
+			let rows = n.div_ceil(cols);
+			for (i, tile) in tiles.iter().enumerate().take(n) {
+				let row = i / cols;
+				let len = (n - row * cols).min(cols);
+				let x = 102 + (2 * (i % cols) + 1) * 105 / cols - len * 105 / cols;
+				let y = (2 * row + 1) * 102 / rows;
+				assert_eq!(grid.get_pixel(x as u32, y as u32), tile.get_pixel(0, 0));
+			}
+			if cols > 1 {
+				assert_eq!(grid.get_pixel(210 / cols as u32 - 3, 50)[3], 0);
+			}
+		}
+	}
+
+	#[test]
+	fn square_crop_prefers_the_edge_with_lettering() {
+		let mut cover = RgbaImage::new(100, 150);
+		assert_eq!(crop_top(&cover, 50), 25);
+		for x in (0..100).step_by(4) {
+			for y in 10..25 {
+				cover.put_pixel(x, y, Rgba([255; 4]));
+			}
+		}
+		assert!(crop_top(&cover, 50) < 10);
+		assert!(crop_top(&image::imageops::flip_vertical(&cover), 50) > 40);
+	}
+}

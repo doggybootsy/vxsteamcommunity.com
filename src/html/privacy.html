@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" style="--tint: {{tint}}">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="theme-color" content="{{tint}}" />
+		<title>Privacy policy · {{date}} · vxsteamcommunity.com</title>
+		<style>
+			body {
+				margin: 0 auto;
+				max-width: 640px;
+				padding: 48px 24px;
+				background: color-mix(in srgb, var(--tint) 5%, #101217);
+				color: color-mix(in srgb, var(--tint) 20%, white);
+				font:
+					16px/1.6 system-ui,
+					sans-serif;
+				overflow-wrap: anywhere;
+			}
+
+			a {
+				color: color-mix(in srgb, var(--tint) 82%, white);
+				text-underline-offset: 4px;
+			}
+
+			h1,
+			h2 {
+				line-height: 1.2;
+			}
+		</style>
+	</head>
+	<body>
+		<a href="/">← vxsteamcommunity.com</a>
+		<main>{{content}}</main>
+	</body>
+</html>

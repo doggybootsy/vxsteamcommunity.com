@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en" style="--tint: {{tint}}">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="theme-color" content="{{tint}}" />
+		<title>vxsteamcommunity.com</title>
+		<style>
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+				min-height: 100vh;
+				display: grid;
+				place-items: center;
+				padding: 24px;
+				background: color-mix(in srgb, var(--tint) 5%, #101217);
+				color: color-mix(in srgb, var(--tint) 20%, white);
+				font:
+					16px/1.6 system-ui,
+					sans-serif;
+			}
+
+			main {
+				width: 100%;
+				max-width: 580px;
+			}
+
+			h1 {
+				font-size: clamp(28px, 5vw, 40px);
+				line-height: 1.2;
+			}
+
+			p,
+			.before {
+				color: color-mix(in srgb, var(--tint) 48%, white);
+			}
+
+			code {
+				overflow-wrap: anywhere;
+				font-size: 0.95em;
+			}
+
+			.example {
+				padding: 20px;
+				background: color-mix(in srgb, var(--tint) 7%, #191c23);
+				border: 1px solid color-mix(in srgb, var(--tint) 12%, #2c313b);
+				border-radius: 10px;
+				margin: 24px 0;
+			}
+
+			strong,
+			a {
+				color: color-mix(in srgb, var(--tint) 82%, white);
+			}
+
+			a {
+				text-underline-offset: 4px;
+			}
+		</style>
+	</head>
+	<body>
+		<main>
+			<h1>Better Steam embeds.</h1>
+			<p>
+				Just add <strong>vx</strong> in front of steamcommunity.com to get richer embeds when
+				sharing Steam links.
+			</p>
+			<div class="example">
+				<code class="before">https://steamcommunity.com/…</code>
+				<br />
+				<code>https://<strong>vx</strong>steamcommunity.com/…</code>
+			</div>
+			<a href="https://github.com/doggybootsy/vxsteamcommunity.com">View source on GitHub</a>
+			· <a href="/privacy">Privacy policy</a>
+		</main>
+	</body>
+</html>

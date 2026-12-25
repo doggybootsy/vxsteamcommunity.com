@@ -38,6 +38,37 @@ pub fn truncate(text: &str, max: usize) -> String {
 	format!("{}…", cut[..end].trim_end())
 }
 
+regexes! {
+	ENTITY = r"&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#x[0-9a-fA-F]+);";
+}
+
+/// Decode Steam display fields once, before truncation and output escaping.
+/// Handle each entity separately so a bare ampersand or unknown name can't block the rest.
+fn decode_entities(value: String) -> String {
+	if !value.contains('&') {
+		return value;
+	}
+
+	ENTITY
+		.replace_all(&value, |captures: &Captures| {
+			let entity = &captures[0];
+			quick_xml::escape::unescape(entity)
+				.unwrap_or_else(|_| entity.into())
+				.into_owned()
+		})
+		.into_owned()
+}
+
+pub fn steam_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+	use serde::Deserialize;
+	String::deserialize(input).map(decode_entities)
+}
+
+pub fn optional_steam_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+	use serde::Deserialize;
+	Option::<String>::deserialize(input).map(|value| value.map(decode_entities))
+}
+
 pub fn escape_html(text: &str) -> String {
 	text.replace('&', "&amp;")
 		.replace('<', "&lt;")
@@ -71,7 +102,10 @@ pub fn compact_number(number: u64) -> String {
 	let tenths = |unit: u64| (u128::from(number) * 10 + u128::from(unit) / 2) / u128::from(unit);
 
 	// Rounding can reach the next unit, 999,950 is 1M and not 1000K
-	let (unit, suffix) = units.into_iter().find(|&(unit, _)| tenths(unit) < 10_000).unwrap_or(units[3]);
+	let (unit, suffix) = units
+		.into_iter()
+		.find(|&(unit, _)| tenths(unit) < 10_000)
+		.unwrap_or(units[3]);
 	let tenths = tenths(unit);
 
 	match tenths % 10 {
@@ -89,10 +123,15 @@ pub fn iso_date(timestamp: u32) -> String {
 	let era = shifted / 146_097;
 	let day_of_era = shifted % 146_097;
 	let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+
 	let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
 	let shifted_month = (5 * day_of_year + 2) / 153;
 	let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-	let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+	let month = if shifted_month < 10 {
+		shifted_month + 3
+	} else {
+		shifted_month - 9
+	};
 	let year = year_of_era + era * 400 + u32::from(month <= 2);
 
 	format!(
@@ -130,8 +169,12 @@ regexes! {
 /// outside the link and any left inside are removed
 /// <https://github.com/discord/discord-api-docs/issues/6810>
 pub fn masked_link(text: &str, url: &str) -> String {
-	let (leading, rest) = text.split_at(LEADING_EMOJI.find(text).map_or(0, |found| found.end()));
-	let (label, trailing) = rest.split_at(TRAILING_EMOJI.find(rest).map_or(rest.len(), |found| found.start()));
+	let label_start = LEADING_EMOJI.find(text).map_or(0, |found| found.end());
+	let (leading, rest) = text.split_at(label_start);
+
+	let label_end = TRAILING_EMOJI.find(rest).map_or(rest.len(), |found| found.start());
+	let (label, trailing) = rest.split_at(label_end);
+
 	let label = ANY_EMOJI.replace_all(label, "");
 	let label = label.trim();
 
@@ -197,8 +240,11 @@ pub fn format_workshop_text(text: &str) -> String {
 	}
 
 	let text = QUOTE.replace_all(&text, |quote: &Captures| {
-		quote[1].trim().split('\n').map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+		let lines = quote[1].trim().split('\n');
+		let quoted_lines = lines.map(|line| format!("> {line}")).collect::<Vec<_>>();
+		quoted_lines.join("\n")
 	});
+
 	let text = LIST.replace_all(&text, "").replace("[*]", "• ");
 	let text = COLOR.replace_all(&text, "${1}");
 	let text = SIZE.replace_all(&text, "${1}");
@@ -206,12 +252,19 @@ pub fn format_workshop_text(text: &str) -> String {
 
 	// Links are built in the same pass that strips unknown tags, so their brackets are never rescanned
 	let text = LINK_OR_TAG.replace_all(&text, |link: &Captures| {
-		let (Some(href), Some(label)) = (link.get(1), link.get(2)) else { return String::new() };
+		let (Some(href), Some(label)) = (link.get(1), link.get(2)) else {
+			return String::new();
+		};
+
 		let label = NON_EMPTY_TAG.replace_all(label.as_str(), "");
 		let label = label.trim();
 
 		// Links around an image have no text left (or only leftover markdown), so drop them
-		if has_visible_text(label) { masked_link(label, href.as_str()) } else { String::new() }
+		if has_visible_text(label) {
+			masked_link(label, href.as_str())
+		} else {
+			String::new()
+		}
 	});
 
 	BLANK_LINES.replace_all(&text, "\n\n").trim().to_owned()
@@ -233,7 +286,15 @@ mod tests {
 
 	#[test]
 	fn formats_numbers() {
-		let cases = [(0, "0"), (999, "999"), (1000, "1K"), (1250, "1.3K"), (999_949, "999.9K"), (999_950, "1M"), (12_345_678, "12.3M")];
+		let cases = [
+			(0, "0"),
+			(999, "999"),
+			(1000, "1K"),
+			(1250, "1.3K"),
+			(999_949, "999.9K"),
+			(999_950, "1M"),
+			(12_345_678, "12.3M"),
+		];
 		for (number, expected) in cases {
 			assert_eq!(compact_number(number), expected);
 		}
@@ -259,7 +320,10 @@ mod tests {
 	fn converts_bbcode() {
 		assert_eq!(format_workshop_text("[h1]Hi[/h1]\r\n[b]a[/b] [u]b[/u]"), "## Hi\n**a** __b__");
 		assert_eq!(format_workshop_text("[quote]a\nb[/quote]"), "> a\n> b");
-		assert_eq!(format_workshop_text("[url=https://a.b][b]x[/b][/url][url=https://a.b][img]y[/img][/url]"), "[**x**](https://a.b)");
+		assert_eq!(
+			format_workshop_text("[url=https://a.b][b]x[/b][/url][url=https://a.b][img]y[/img][/url]"),
+			"[**x**](https://a.b)"
+		);
 		assert_eq!(to_plain_text("[IMG]x[/IMG][b]a[/b]\n\n b"), "a b");
 	}
 }
