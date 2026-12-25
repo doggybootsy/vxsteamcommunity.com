@@ -2,12 +2,17 @@
 set -eu
 
 version=0.9.0
-builder=target/tools/bin/worker-build
+tools="${CARGO_TARGET_DIR:-target}/tools"
+builder="$tools/bin/worker-build"
 
 if [ ! -x "$builder" ] || [ "$("$builder" --version)" != "$version" ]; then
-	# Skip optimization and debug symbols for the build tool only.
-	CARGO_PROFILE_DEV_DEBUG=0 cargo install -q worker-build --version "=$version" \
-		--debug --bin worker-build --root target/tools
+	echo "Installing worker-build $version"
+	# Cache only the executable, not the build tool's intermediate files.
+	(
+		unset CARGO_TARGET_DIR
+		CARGO_PROFILE_DEV_DEBUG=0 cargo install -q worker-build --version "=$version" \
+			--debug --bin worker-build --root "$tools"
+	)
 fi
 
 "$builder" --release
