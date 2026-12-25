@@ -6,6 +6,7 @@
 		"worker": "cargo install -q worker-build --version ^0.9 --root target/tools && target/tools/bin/worker-build --release && perl -pi -e 's/import source /import /' build/index.js",
 		"dev": "bun run worker && cf dev",
 		"build": "bun run worker && cf build",
+		"build:ci": "curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --target wasm32-unknown-unknown && . \"$HOME/.cargo/env\" && bun run build",
 		"deploy": "bun run worker && cf deploy",
 		"check": "bun run worker && cf workers types && vp check",
 		"format": "vp fmt",
