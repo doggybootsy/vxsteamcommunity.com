@@ -1,4 +1,5 @@
 use crate::{
+	community::Preview,
 	http,
 	steam::{Player, WorkshopItem},
 	text::{compact_number, escape_markdown, format_workshop_text, masked_link, truncate, utf16_len},
@@ -60,9 +61,8 @@ pub async fn get_gallery(item: &WorkshopItem) -> Vec<GalleryImage> {
 	join_all(previews.into_iter().map(async |(preview, url)| {
 		let base = url.split(['?', '#']).next().unwrap_or(url);
 		let (width, height) = GALLERY_SIZE;
-		let url = format!(
-			"{base}?imw={width}&imh={height}&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=true"
-		);
+		let url =
+			format!("{base}?imw={width}&imh={height}&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=true");
 
 		// Steam doesn't letterbox gifs, so they keep their own aspect ratio
 		let is_gif = preview.filename.as_ref().is_some_and(|name| name.to_lowercase().ends_with(".gif"));
@@ -75,6 +75,18 @@ pub async fn get_gallery(item: &WorkshopItem) -> Vec<GalleryImage> {
 
 fn text_display(content: String) -> Value {
 	json!({ "type": TEXT_DISPLAY, "content": content })
+}
+
+fn title_link(title: &str, url: &str) -> String {
+	// Discord displays bracket escapes literally inside a link label.
+	// Keep escaping unmatched brackets and potential link destinations.
+	static LABEL: LazyLock<Regex> =
+		LazyLock::new(|| Regex::new(r"^(?:[^\[\]]|\[[^\[\]]*\])*$").expect("regex should be valid"));
+	let mut label = escape_markdown(title);
+	if title.contains('[') && !title.contains("](") && LABEL.is_match(title) {
+		label = label.replace(r"\[", "[").replace(r"\]", "]");
+	}
+	masked_link(&label, url)
 }
 
 fn separator() -> Value {
@@ -129,11 +141,11 @@ pub fn create_container(
 		byline += &format!(" for **{}**", escape_markdown(app_name));
 	}
 
-	let mut stats = format!(
-		"-# {} subscribers • {} favorites",
-		compact_number(item.subscriptions),
-		compact_number(item.favorited)
-	);
+	let mut stats = match item.kind() {
+		Some(kind) => format!("-# {kind} • {} views", compact_number(item.views)),
+		None => format!("-# {} subscribers", compact_number(item.subscriptions)),
+	};
+	stats += &format!(" • {} favorites", compact_number(item.favorited));
 	if let Some(votes) = &item.vote_data {
 		let total = votes.votes_up + votes.votes_down;
 		if total > 0 {
@@ -141,10 +153,8 @@ pub fn create_container(
 		}
 	}
 
-	let header = vec![
-		text_display(format!("## {}\n{byline}", masked_link(&escape_markdown(&item.title), &url))),
-		text_display(stats),
-	];
+	let header =
+		vec![text_display(format!("## {}\n{byline}", title_link(&item.title, &url))), text_display(stats)];
 
 	// Sections require an accessory, so without a thumbnail the text goes straight into the container
 	let mut components = match thumbnail {
@@ -178,25 +188,89 @@ pub fn create_container(
 		.filter(|&id| id != 0)
 		.map_or(String::new(), |id| format!("?appid={id}"));
 
-	components.extend([
-		separator(),
-		text_display(footer),
-		json!({
-			"type": ACTION_ROW,
-			"components": [
-				link_button("View on Steam", "🔗", &url),
-				link_button("Changelog", "📝", &format!("https://steamcommunity.com/sharedfiles/filedetails/changelog/{item_id}")),
-				link_button("More by creator", "🧰", &format!("https://steamcommunity.com/profiles/{}/myworkshopfiles/{app_filter}", item.creator)),
-			]
-		}),
-	]);
+	let mut buttons = vec![link_button("View on Steam", "🔗", &url)];
+	if item.kind().is_none() {
+		buttons.push(link_button(
+			"Changelog",
+			"📝",
+			&format!("https://steamcommunity.com/sharedfiles/filedetails/changelog/{item_id}"),
+		));
+	}
+	let section = match item.file_type {
+		3 => "images",
+		4 | 14 => "videos",
+		5 => "screenshots",
+		9 | 10 => "myworkshopfiles/?section=guides",
+		_ => "myworkshopfiles",
+	};
+	let more = if section.contains('?') {
+		format!("https://steamcommunity.com/profiles/{}/{section}", item.creator)
+	} else {
+		format!("https://steamcommunity.com/profiles/{}/{section}/{app_filter}", item.creator)
+	};
+	buttons.push(link_button("More by creator", "🧰", &more));
+	components.extend([separator(), text_display(footer), json!({ "type": ACTION_ROW, "components": buttons })]);
 
 	json!({ "type": CONTAINER, "accent_color": color, "components": components })
+}
+
+pub fn community_container(preview: &Preview, url: &str, color: u32, length: usize) -> Value {
+	let heading = format!("-# Steam • {}\n## {}", preview.section, escape_markdown(&preview.title));
+	let mut components = vec![match &preview.image {
+		Some(image) => json!({
+			"type": SECTION,
+			"components": [text_display(heading)],
+			"accessory": { "type": THUMBNAIL, "media": { "url": image }, "description": preview.title }
+		}),
+		None => text_display(heading),
+	}];
+	if length > 0 && !preview.description.is_empty() {
+		components.push(text_display(escape_markdown(&truncate(&preview.description, length))));
+	}
+	components.push(json!({
+		"type": ACTION_ROW,
+		"components": [link_button("View on Steam", "🔗", url)]
+	}));
+	json!({ "type": CONTAINER, "accent_color": color, "components": components })
+}
+
+pub fn profile_container(player: &Player, url: &str, color: u32) -> Value {
+	let mut text = format!("## {}", title_link(&player.personaname, url));
+	if let Some(game) = player.gameextrainfo.as_deref().filter(|game| !game.is_empty()) {
+		text += &format!("\nPlaying **{}**", escape_markdown(game));
+	}
+	if let Some(created) = player.timecreated.filter(|&time| time > 0) {
+		text += &format!("\n-# Member since <t:{created}:D>");
+	}
+
+	let header = match player.avatarfull.as_deref().filter(|url| !url.is_empty()) {
+		Some(avatar) => json!({
+			"type": SECTION,
+			"components": [text_display(text)],
+			"accessory": { "type": THUMBNAIL, "media": { "url": avatar }, "description": player.personaname }
+		}),
+		None => text_display(text),
+	};
+
+	json!({
+		"type": CONTAINER,
+		"accent_color": color,
+		"components": [
+			header,
+			{ "type": ACTION_ROW, "components": [link_button("View profile on Steam", "🔗", url)] }
+		]
+	})
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn preserves_bracketed_title_tags() {
+		assert_eq!(title_link("[Mod] Cool *Pack* [v2]", "u"), r"[[Mod] Cool \*Pack\* [v2]](u)");
+		assert_eq!(title_link("[Mod](other)", "u"), r"[\[Mod\](other)](u)");
+	}
 
 	#[test]
 	fn reads_gif_sizes() {

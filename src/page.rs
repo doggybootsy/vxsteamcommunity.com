@@ -1,6 +1,7 @@
 use crate::{
 	color::fallback_color,
-	component::{GalleryImage, create_container},
+	community::Preview,
+	component::{GalleryImage, community_container, create_container, profile_container},
 	steam::{Player, WorkshopItem},
 	text::{escape_html, group_digits, iso_date, to_plain_text, truncate},
 	thumbnail::Thumbnail,
@@ -21,6 +22,7 @@ pub struct Context<'a> {
 	pub gallery: &'a [GalleryImage],
 	pub item_id: &'a str,
 	pub page_url: &'a str,
+	pub steam_url: &'a str,
 }
 
 /// Uses the longest description that still fits in Discord's limit, or nothing so the open graph tags get used
@@ -29,11 +31,15 @@ fn create_payload(context: &Context, color: u32) -> Option<String> {
 
 	DESCRIPTION_LENGTHS.into_iter().find_map(|length| {
 		let container = create_container(item, creator, thumbnail, gallery, color, item_id, length);
-		// Stops a "</script>" in the text from closing the tag
-		let payload = json!({ "component": container }).to_string().replace('<', "\\u003c");
-
-		(payload.len() <= MAX_PAYLOAD_BYTES).then_some(payload)
+		component_script(container)
 	})
+}
+
+fn component_script(container: serde_json::Value) -> Option<String> {
+	// Stops a "</script>" in the text from closing the tag
+	let payload = json!({ "component": container }).to_string().replace('<', "\\u003c");
+	(payload.len() <= MAX_PAYLOAD_BYTES)
+		.then(|| format!(r#"<script id="discord:component-embed" type="application/json">{payload}</script>"#))
 }
 
 #[derive(Default)]
@@ -74,15 +80,12 @@ impl Meta {
 
 /// A page with link preview tags, people that open it get sent to the workshop item
 pub fn render(context: &Context) -> String {
-	let Context { item, creator, thumbnail, gallery, item_id, page_url } = *context;
+	let Context { item, creator, thumbnail, gallery, item_id, page_url, steam_url } = *context;
 
 	let color = thumbnail.map_or_else(|| fallback_color(&item.creator, item_id), |thumbnail| thumbnail.color);
-	let payload = create_payload(context, color).map_or(String::new(), |payload| {
-		format!(r#"<script id="discord:component-embed" type="application/json">{payload}</script>"#)
-	});
+	let payload = create_payload(context, color).unwrap_or_default();
 
 	let description = truncate(&to_plain_text(&item.file_description), MAX_OG_DESCRIPTION_LENGTH);
-	let steam_url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}");
 	let tags: Vec<_> = item.tags.iter().map(|tag| tag.name()).collect();
 
 	// Most sites only use the first image, so the item's own preview goes before the gallery
@@ -92,7 +95,9 @@ pub fn render(context: &Context) -> String {
 			size: Some((thumbnail.width, thumbnail.height)),
 			content_type: thumbnail.content_type.as_deref(),
 		}),
-		None if !item.preview_url.is_empty() => Some(PreviewImage { url: &item.preview_url, ..Default::default() }),
+		None if !item.preview_url.is_empty() => {
+			Some(PreviewImage { url: &item.preview_url, ..Default::default() })
+		}
 		None => None,
 	};
 	let images: Vec<_> = preview
@@ -105,9 +110,9 @@ pub fn render(context: &Context) -> String {
 		.collect();
 
 	let cover = images.first();
-	let is_wide = cover.and_then(|image| image.size).is_some_and(|(width, height)| {
-		height > 0 && f64::from(width) / f64::from(height) >= MIN_LARGE_CARD_RATIO
-	});
+	let is_wide = cover
+		.and_then(|image| image.size)
+		.is_some_and(|(width, height)| height > 0 && f64::from(width) / f64::from(height) >= MIN_LARGE_CARD_RATIO);
 
 	let mut meta = Meta::default();
 	meta.add("description", &description);
@@ -115,7 +120,7 @@ pub fn render(context: &Context) -> String {
 	meta.add("keywords", &tags.join(", "));
 	meta.add("theme-color", &format!("#{color:06x}"));
 
-	meta.add("og:site_name", "Steam Workshop");
+	meta.add("og:site_name", if item.kind().is_some() { "Steam Community" } else { "Steam Workshop" });
 	meta.add("og:type", "article");
 	meta.add("og:locale", "en_US");
 	meta.add("og:url", page_url);
@@ -144,9 +149,72 @@ pub fn render(context: &Context) -> String {
 	// Slack shows these as fields
 	meta.add("twitter:label1", "Created by");
 	meta.add("twitter:data1", &creator.personaname);
-	meta.add("twitter:label2", "Subscribers");
-	meta.add("twitter:data2", &group_digits(item.subscriptions));
+	let (metric, count) =
+		if item.kind().is_some() { ("Views", item.views) } else { ("Subscribers", item.subscriptions) };
+	meta.add("twitter:label2", metric);
+	meta.add("twitter:data2", &group_digits(count));
 
+	html_page(&item.title, steam_url, meta, &payload)
+}
+
+const COMMUNITY_COLOR: u32 = 0x1b2838;
+
+pub fn render_profile(player: &Player, steam_url: &str, page_url: &str) -> String {
+	let payload = component_script(profile_container(player, steam_url, COMMUNITY_COLOR)).unwrap_or_default();
+	let mut details = Vec::new();
+	if let Some(game) = player.gameextrainfo.as_deref().filter(|game| !game.is_empty()) {
+		details.push(format!("Playing {game}"));
+	}
+	if let Some(created) = player.timecreated.filter(|&time| time > 0) {
+		details.push(format!("Member since {}", &iso_date(created)[..10]));
+	}
+	if details.is_empty() {
+		details.push("Steam Community profile".to_owned());
+	}
+	let preview = Preview {
+		section: "Profile",
+		title: player.personaname.clone(),
+		description: details.join(" • "),
+		image: player.avatarfull.clone().filter(|url| !url.is_empty()),
+	};
+	community_page(&preview, steam_url, page_url, &payload)
+}
+
+pub fn render_community(preview: &Preview, steam_url: &str, page_url: &str) -> String {
+	let payload = DESCRIPTION_LENGTHS
+		.into_iter()
+		.find_map(|len| component_script(community_container(preview, steam_url, COMMUNITY_COLOR, len)))
+		.unwrap_or_default();
+	community_page(preview, steam_url, page_url, &payload)
+}
+
+fn community_page(preview: &Preview, steam_url: &str, page_url: &str, payload: &str) -> String {
+	let mut meta = Meta::default();
+	let kind = match preview.section {
+		"Profile" => "profile",
+		"Review" | "Discussion" | "Announcement" => "article",
+		_ => "website",
+	};
+	let description = if preview.description.is_empty() { preview.section } else { &preview.description };
+	meta.add("theme-color", &format!("#{COMMUNITY_COLOR:06x}"));
+	meta.add("description", description);
+	meta.add("og:site_name", "Steam Community");
+	meta.add("og:type", kind);
+	meta.add("og:url", page_url);
+	meta.add("og:title", &preview.title);
+	meta.add("og:description", description);
+	meta.add("twitter:card", "summary");
+	meta.add("twitter:title", &preview.title);
+	meta.add("twitter:description", description);
+	if let Some(url) = &preview.image {
+		meta.add_image(&PreviewImage { url, ..Default::default() }, &preview.title);
+		meta.add("twitter:image", url);
+		meta.add("twitter:image:alt", &preview.title);
+	}
+	html_page(&preview.title, steam_url, meta, payload)
+}
+
+fn html_page(title: &str, steam_url: &str, meta: Meta, payload: &str) -> String {
 	format!(
 		r#"<!DOCTYPE html>
 <html lang="en" prefix="og: https://ogp.me/ns# article: https://ogp.me/ns/article#">
@@ -162,7 +230,8 @@ pub fn render(context: &Context) -> String {
 	You should be automatically redirected. If you are not redirected, <a href="{steam_url}">click here</a>.
 </body>
 </html>"#,
-		title = escape_html(&item.title),
+		title = escape_html(title),
+		steam_url = escape_html(steam_url),
 		meta = meta.0.join("\n\t"),
 	)
 }
