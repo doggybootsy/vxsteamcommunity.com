@@ -1,3 +1,5 @@
+mod browse;
+pub use browse::Browse;
 use worker::Url;
 
 #[derive(Debug, PartialEq)]
@@ -13,22 +15,37 @@ pub enum Route<'a> {
 
 #[derive(Debug, PartialEq)]
 pub enum Target<'a> {
-	App(String, &'static str),
+	GameHub(&'a str),
+	AppReviews(&'a str),
+	AppDiscussions(&'a str, &'a str),
+	GroupDiscussions { owner: &'a str, name: &'a str, forum: &'a str },
+	Achievements(&'a str),
+	MarketApp(&'a str),
 	UserSection { vanity: bool, user: &'a str, page: UserPage<'a> },
 	Group(&'a str, &'a str),
 	Discussion { owner: &'a str, name: &'a str, forum: &'a str, topic: &'a str },
+	Announcements { owner: &'a str, name: &'a str },
 	Announcement { owner: &'a str, name: &'a str, post: &'a str },
 	Listing(&'a str, &'a str),
 	MarketSearch(Option<String>, String),
-	Workshop,
+	Changelog { file: &'a str, page: u32 },
+	PopularFiles(Browse),
 	Market,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum UserPage<'a> {
-	Overview(&'static str),
+	Reviews { page: u32 },
+	Friends,
+	Games,
+	RecentGames,
+	Achievements(&'a str),
+	Inventory { appid: u32, contextid: u64 },
+	Badges,
+	Badge { badgeid: u32 },
+	GameCards { appid: u32, foil: bool },
 	Review(&'a str),
-	Files { section: &'static str, appid: u32, file_type: u8, page: u32 },
+	Files { section: FileSection, appid: u32, page: u32 },
 }
 
 /// Normalize the path without decoding escaped separators in market names or query values.
@@ -73,11 +90,19 @@ pub fn compact_destination(destination: &str) -> String {
 	let mut target = source.clone();
 	target.set_query(None);
 
+	let path = source.path().trim_end_matches('/');
 	for (name, value) in source.query_pairs() {
 		let keep = match name.as_ref() {
 			"id" | "appid" | "p" => numeric(&value),
-			"q" => source.path().trim_end_matches('/') == "/market/search",
-			"section" | "browsefilter" => source.path().trim_end_matches('/').ends_with("/myworkshopfiles"),
+			"contextid" => path.ends_with("/inventory") && numeric(&value),
+			"tab" => {
+				(path.ends_with("/games") && value == "recent")
+					|| (path.contains("/stats/") && value == "achievements")
+			}
+			"border" => path.contains("/gamecards/") && value == "1",
+			"q" => path == "/market/search",
+			"section" | "browsefilter" if path.ends_with("/myworkshopfiles") => true,
+			_ if path.starts_with("/workshop") || path.starts_with("/app/") => browse::is_filter(&name),
 			_ => false,
 		};
 
@@ -89,8 +114,41 @@ pub fn compact_destination(destination: &str) -> String {
 	target.into()
 }
 
-// GetUserFiles uses EPublishedFileInfoMatchingFileType filters. These differ
+// GetUserFiles and QueryFiles use EPublishedFileInfoMatchingFileType filters. These differ
 // from the file_type enum returned on each Workshop item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+pub enum FileSection {
+	Workshop = 0,
+	Collection = 1,
+	Artwork = 2,
+	Videos = 3,
+	Screenshots = 4,
+	Guides = 10,
+}
+
+impl FileSection {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Workshop => "Workshop",
+			Self::Collection => "Collection",
+			Self::Artwork => "Artwork",
+			Self::Videos => "Videos",
+			Self::Screenshots => "Screenshots",
+			Self::Guides => "Guides",
+		}
+	}
+
+	fn media(path: &str) -> Option<Self> {
+		match path {
+			"images" => Some(Self::Artwork),
+			"videos" => Some(Self::Videos),
+			"screenshots" => Some(Self::Screenshots),
+			_ => None,
+		}
+	}
+}
+
 fn files(url: &Url, path: &str) -> Option<UserPage<'static>> {
 	let mut appid = 0;
 	let mut page = 1;
@@ -107,39 +165,77 @@ fn files(url: &Url, path: &str) -> Option<UserPage<'static>> {
 		}
 	}
 
-	let (section, file_type) = match path {
-		"screenshots" => ("Screenshots", 4),
-		"images" => ("Artwork", 2),
-		"videos" => ("Videos", 3),
-		"myworkshopfiles" => match section.as_str() {
-			"" | "items" => ("Workshop", 0),
-			"collections" => ("Collection", 1),
-			"guides" => ("Guides", 10),
+	let section = if path == "myworkshopfiles" {
+		match section.as_str() {
+			"" | "items" => FileSection::Workshop,
+			"collections" => FileSection::Collection,
+			"guides" => FileSection::Guides,
 			_ => return None,
-		},
-		_ => return None,
+		}
+	} else {
+		FileSection::media(path)?
 	};
 
-	Some(UserPage::Files { section, appid, file_type, page })
+	Some(UserPage::Files { section, appid, page })
+}
+
+// Browsers never send Steam's #appid_contextid fragment to the Worker.
+// Accept an explicit query and infer the context only for known inventories.
+fn inventory(appid: Option<String>, contextid: Option<String>) -> Option<UserPage<'static>> {
+	let appid = positive_id(appid.as_deref().unwrap_or("753"))?;
+	let contextid = match contextid {
+		Some(value) if numeric(&value) => value.parse::<u64>().ok().filter(|&id| id != 0)?,
+		Some(_) => return None,
+		None => match appid {
+			753 => 6,
+			730 | 440 | 570 | 252490 => 2,
+			_ => return None,
+		},
+	};
+	Some(UserPage::Inventory { appid, contextid })
+}
+
+/// Steam selects the game tab via a fragment. Preserve the query on VX
+/// launch buttons so the /open/ handler can restore the fragment too.
+pub fn select_inventory(url: &mut Url) {
+	if !url.path().trim_end_matches('/').ends_with("/inventory")
+		|| !url
+			.query_pairs()
+			.any(|(key, _)| matches!(key.as_ref(), "appid" | "contextid"))
+	{
+		return;
+	}
+	if let Route::Community(Target::UserSection { page: UserPage::Inventory { appid, contextid }, .. }) =
+		classify(url)
+	{
+		url.set_fragment(Some(&format!("{appid}_{contextid}")));
+	}
 }
 
 fn numeric(value: &str) -> bool {
 	!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn vanity(value: &str) -> bool {
+fn positive_id(value: &str) -> Option<u32> {
+	value.parse::<u32>().ok().filter(|&id| numeric(value) && id != 0)
+}
+
+fn group(owner: &str, name: &str) -> bool {
+	(owner == "groups" && vanity(name)) || (owner == "gid" && numeric(name))
+}
+
+fn announcement_owner(owner: &str, name: &str) -> bool {
+	group(owner, name) || (owner == "games" && vanity(name)) || (owner == "ogg" && numeric(name))
+}
+
+pub(crate) fn vanity(value: &str) -> bool {
 	!value.is_empty()
 		&& value
 			.bytes()
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Changelogs are button destinations even though they have no preview.
 pub fn can_open(url: &Url) -> bool {
-	if let Some(id) = url.path().strip_prefix("/sharedfiles/filedetails/changelog/") {
-		return numeric(id.trim_end_matches('/'));
-	}
-
 	!matches!(classify(url), Route::Home | Route::Privacy | Route::Redirect)
 }
 
@@ -153,6 +249,10 @@ pub fn classify(url: &Url) -> Route<'_> {
 			.find(|(key, _)| key == name)
 			.map(|(_, v)| v.into_owned())
 	};
+	let browse = |appid, section| {
+		Browse::parse(url, appid, section).map_or(Redirect, |query| Community(Target::PopularFiles(query)))
+	};
+	let page = || parameter("p").and_then(|p| positive_id(&p)).unwrap_or(1);
 
 	match segments.as_slice() {
 		[""] if path.is_empty() => Home,
@@ -160,42 +260,64 @@ pub fn classify(url: &Url) -> Route<'_> {
 		["sharedfiles" | "workshop", "filedetails"] => {
 			parameter("id").filter(|v| numeric(v)).map_or(Redirect, File)
 		}
+		["sharedfiles", "filedetails", "changelog", file] if numeric(file) => {
+			Community(Target::Changelog { file, page: page() })
+		}
 
-		["workshop"] => Community(Target::Workshop),
+		["workshop"] => browse(0, FileSection::Workshop),
 		["workshop", "browse"] => parameter("appid")
-			.filter(|v| numeric(v))
-			.map_or(Redirect, |id| Community(Target::App(id, "Workshop"))),
+			.and_then(|id| positive_id(&id))
+			.map_or(Redirect, |id| browse(id, FileSection::Workshop)),
 
-		["app", id] if numeric(id) => Community(Target::App(id.to_string(), "Game hub")),
-		["app", id, section] if numeric(id) => {
-			let label = match *section {
-				"workshop" => "Workshop",
-				"screenshots" => "Screenshots",
-				"images" => "Artwork",
-				"videos" => "Videos",
-				"guides" => "Guides",
-				"reviews" => "Reviews",
-				"discussions" => "Discussions",
-				_ => return Redirect,
+		["app", id] if numeric(id) => Community(Target::GameHub(id)),
+		["app", id, path] if numeric(id) => {
+			let section = match *path {
+				"reviews" => return Community(Target::AppReviews(id)),
+				"discussions" => return Community(Target::AppDiscussions(id, "0")),
+				"workshop" => FileSection::Workshop,
+				"guides" => FileSection::Guides,
+				_ => match FileSection::media(path) {
+					Some(section) => section,
+					None => return Redirect,
+				},
 			};
-
-			Community(Target::App(id.to_string(), label))
+			positive_id(id).map_or(Redirect, |id| browse(id, section))
 		}
 
-		["achievements", id] | ["stats", id, "achievements"] if numeric(id) => {
-			Community(Target::App(id.to_string(), "Achievements"))
-		}
+		["achievements", id] | ["stats", id, "achievements"] if numeric(id) => Community(Target::Achievements(id)),
 
 		[kind, name, rest @ ..] if (*kind == "id" && vanity(name)) || (*kind == "profiles" && numeric(name)) => {
 			let page = match rest {
 				[] if *kind == "id" => return Profile(name),
 				[] => return Player(name),
 				["recommended", app] if numeric(app) => UserPage::Review(app),
-				["recommended" | "reviews"] => UserPage::Overview("Reviews"),
-				["friends"] => UserPage::Overview("Friends"),
-				["games"] => UserPage::Overview("Games"),
-				["inventory"] => UserPage::Overview("Inventory"),
-				["badges"] => UserPage::Overview("Badges"),
+				["recommended" | "reviews"] => UserPage::Reviews { page: page() },
+				["friends"] => UserPage::Friends,
+				["games"] if parameter("tab").as_deref() == Some("recent") => UserPage::RecentGames,
+				["games"] => UserPage::Games,
+				["stats", id]
+					if positive_id(id).is_some() && parameter("tab").as_deref() == Some("achievements") =>
+				{
+					UserPage::Achievements(id)
+				}
+				["inventory"] => match inventory(parameter("appid"), parameter("contextid")) {
+					Some(inventory) => inventory,
+					None => return Redirect,
+				},
+				["badges"] => UserPage::Badges,
+				["badges", badge] => match positive_id(badge) {
+					Some(badgeid) => UserPage::Badge { badgeid },
+					None => return Redirect,
+				},
+				["gamecards", game] => {
+					let Some(appid) = positive_id(game) else { return Redirect };
+					let foil = match parameter("border").as_deref() {
+						None | Some("0") => false,
+						Some("1") => true,
+						_ => return Redirect,
+					};
+					UserPage::GameCards { appid, foil }
+				}
 				[path] => match files(url, path) {
 					Some(page) => page,
 					None => return Redirect,
@@ -206,27 +328,34 @@ pub fn classify(url: &Url) -> Route<'_> {
 			Community(Target::UserSection { vanity: *kind == "id", user: name, page })
 		}
 
-		["groups", name] if vanity(name) => Community(Target::Group("groups", name)),
-		["gid", id] if numeric(id) => Community(Target::Group("gid", id)),
-		[kind, name, "announcements", "detail", post]
-			if numeric(post)
-				&& match *kind {
-					"groups" | "games" => vanity(name),
-					"ogg" => numeric(name),
-					_ => false,
-				} =>
-		{
-			Community(Target::Announcement { owner: kind, name, post })
+		[owner, name] if group(owner, name) => Community(Target::Group(owner, name)),
+		[owner, name, "announcements"] if announcement_owner(owner, name) => {
+			Community(Target::Announcements { owner, name })
+		}
+		[owner, name, "announcements", "detail", post] if numeric(post) && announcement_owner(owner, name) => {
+			Community(Target::Announcement { owner, name, post })
 		}
 
+		["app", id, "discussions", forum] if numeric(id) && numeric(forum) => {
+			Community(Target::AppDiscussions(id, forum))
+		}
 		["app", id, "discussions", forum, topic] if numeric(id) && numeric(forum) && numeric(topic) => {
 			Community(Target::Discussion { owner: "ogg", name: id, forum, topic })
 		}
-		["groups", name, "discussions", forum, topic] if vanity(name) && numeric(forum) && numeric(topic) => {
-			Community(Target::Discussion { owner: "groups", name, forum, topic })
+		[owner, name, "discussions"] if group(owner, name) => {
+			Community(Target::GroupDiscussions { owner, name, forum: "0" })
+		}
+		[owner, name, "discussions", forum] if group(owner, name) && numeric(forum) => {
+			Community(Target::GroupDiscussions { owner, name, forum })
+		}
+		[owner, name, "discussions", forum, topic] if group(owner, name) && numeric(forum) && numeric(topic) => {
+			Community(Target::Discussion { owner, name, forum, topic })
 		}
 
 		// Steam's own discussion hub is the official game group for app 753.
+		["discussions", "forum", forum] if numeric(forum) => {
+			Community(Target::GroupDiscussions { owner: "ogg", name: "753", forum })
+		}
 		["discussions", "forum", forum, topic] if numeric(forum) && numeric(topic) => {
 			Community(Target::Discussion { owner: "ogg", name: "753", forum, topic })
 		}
@@ -236,7 +365,7 @@ pub fn classify(url: &Url) -> Route<'_> {
 			parameter("appid").filter(|v| numeric(v)),
 			parameter("q").unwrap_or_default(),
 		)),
-		["market", "app", id] if numeric(id) => Community(Target::App(id.to_string(), "Community Market")),
+		["market", "app", id] if numeric(id) => Community(Target::MarketApp(id)),
 		["market", "listings", id, hash] if numeric(id) && !hash.is_empty() => {
 			Community(Target::Listing(id, hash))
 		}
@@ -270,6 +399,52 @@ mod tests {
 		for path in ["sharedfiles/filedetails/#123", "workshop/filedetails/?id=12/34", "app//bad/#730"] {
 			assert_eq!(classify(&parse(path)), Route::Redirect);
 		}
+	}
+
+	#[test]
+	fn documented_previews_are_routable_and_launchable() {
+		let routes = include_str!("../routes.md");
+		let mut covered = 0;
+		for line in routes
+			.lines()
+			.filter(|line| line.starts_with('|') && line.contains("🟢 Full"))
+		{
+			let template = line.split('`').nth(1).expect("a path in each coverage row");
+			for (user, group) in [
+				("id/Workshop_Creator", "groups/steamworks"),
+				("profiles/76561199091461669", "gid/103582791433666425"),
+			] {
+				let path = template
+					.replace("{user}", user)
+					.replace("groups/{vanity}", group)
+					.replace("{vanity}", "Workshop_Creator")
+					.replace("{steamid64}", "76561199091461669")
+					.replace("{groupid}", "103582791433666425")
+					.replace("{market_hash_name}", "Item%20%7C%20Name%2FTest")
+					.replace("{appidOrVanity}", "CSGO")
+					.replace("{appid}", "730")
+					.replace("{contextid}", "2")
+					.replace("{forumid}", "0")
+					.replace("{topicid}", "42")
+					.replace("{fileid}", "123")
+					.replace("{badgeid}", "1")
+					.replace("{gid}", "456");
+				assert!(!path.contains('{'), "unexpanded route in {path}");
+				let url = normalize(Url::parse(&format!("https://example.org{path}")).unwrap());
+				assert!(
+					matches!(
+						classify(&url),
+						Route::File(_) | Route::Profile(_) | Route::Player(_) | Route::Community(_)
+					),
+					"no preview for {path}"
+				);
+				assert!(can_open(&url), "cannot launch {path}");
+				let compact = Url::parse(&compact_destination(url.as_str())).unwrap();
+				assert_eq!(classify(&compact), classify(&url), "shortening changed {path}");
+			}
+			covered += 1;
+		}
+		assert!(covered > 0, "no preview rows found in routes.md");
 	}
 
 	#[test]

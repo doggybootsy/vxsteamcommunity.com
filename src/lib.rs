@@ -16,6 +16,7 @@ mod thumbnail;
 
 use futures_util::future::join3;
 use routes::Route;
+use serde::Deserialize;
 use serde_json::json;
 use worker::{Context, Env, Request, RequestInit, Response, Result, Url, console_error, event};
 
@@ -91,20 +92,28 @@ fn format_policy_date(date: &str) -> Option<String> {
 	Some(format!("{month} {day}, {year}"))
 }
 
+#[derive(Deserialize)]
+struct PrivacyPolicy {
+	latest: String,
+	policies: Vec<String>,
+}
+
 async fn latest_privacy_policy(env: &Env, url: &Url) -> Result<Option<(String, String)>> {
 	let assets = env.assets("ASSETS")?;
-	let latest_path = url.join("/privacy/latest")?;
-	let mut latest = assets.fetch(latest_path.as_str(), None).await?;
-	if latest.status_code() != 200 {
+	let latest_path = url.join("/privacy/info")?;
+	let mut manifest = assets.fetch(latest_path.as_str(), None).await?;
+	if manifest.status_code() != 200 {
 		return Ok(None);
 	}
 
-	let date = latest.text().await?.trim().to_owned();
-	if date.is_empty() || !date.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+	let Ok(privacy_policy) = serde_json::from_str::<PrivacyPolicy>(&manifest.text().await?) else {
 		return Ok(None);
-	}
+	};
+	let Some(updated) = format_policy_date(&privacy_policy.latest) else {
+		return Ok(None);
+	};
 
-	let policy_path = url.join(&format!("/privacy/{date}.md"))?;
+	let policy_path = url.join(&format!("/privacy/{}.md", privacy_policy.latest))?;
 	let mut policy = assets.fetch(policy_path.as_str(), None).await?;
 	if policy.status_code() != 200 {
 		return Ok(None);
@@ -115,19 +124,29 @@ async fn latest_privacy_policy(env: &Env, url: &Url) -> Result<Option<(String, S
 		return Ok(None);
 	}
 
-	let Some(updated) = format_policy_date(&date) else {
-		return Ok(None);
-	};
+	let mut older_policies = String::new();
 
-	Ok(Some((date, format!("# Privacy Policy
+	for date in &privacy_policy.policies {
+		if *date == privacy_policy.latest {
+			continue;
+		}
+		let Some(formatted) = format_policy_date(date) else {
+			continue;
+		};
 
-**Last updated {updated}**
+		older_policies.push_str(&format!("- [{formatted}](/public/privacy/{date}.md)\n"));
+	}
 
-{markdown}"))))
+	let mut page = format!("# Privacy Policy\n\n**Last updated {updated}**\n\n{markdown}\n");
+	if !older_policies.is_empty() {
+		page.push_str(&format!("\n**Older policies**\n\n{older_policies}"));
+	}
+
+	Ok(Some((privacy_policy.latest, page)))
 }
 
 async fn privacy_page(env: &Env, url: &Url) -> Result<Response> {
-	let Some((date, markdown)) = latest_privacy_policy(env, url).await? else {
+	let Some((policy_date, markdown)) = latest_privacy_policy(env, url).await? else {
 		return error_response("Privacy policy unavailable", 503);
 	};
 
@@ -135,9 +154,9 @@ async fn privacy_page(env: &Env, url: &Url) -> Result<Response> {
 	pulldown_cmark::html::push_html(&mut content, pulldown_cmark::Parser::new(&markdown));
 
 	let html = include_str!("html/privacy.html")
-		.replace("{{date}}", &date)
+		.replace("{{date}}", &policy_date)
 		.replace("{{content}}", &content);
-	
+
 	let mut response = tinted_page(&html)?;
 	let headers = response.headers_mut();
 
@@ -156,6 +175,7 @@ fn open_in_steam(mut steam: Url, path: &str) -> Result<Response> {
 		return error_response("Unsupported Steam destination", 404);
 	}
 
+	routes::select_inventory(&mut steam);
 	let destination = text::escape_html(steam.as_str());
 	let html = include_str!("html/open.html").replace("{{destination}}", &destination);
 	tinted_page(&html)
@@ -193,7 +213,8 @@ async fn profile_page(id: &str, key: &str, mut steam: Url, url: &Url) -> Result<
 	Response::from_html(html)
 }
 
-async fn community_page(target: routes::Target<'_>, key: &str, steam: Url, page: &Url) -> Result<Response> {
+async fn community_page(target: routes::Target<'_>, key: &str, mut steam: Url, page: &Url) -> Result<Response> {
+	routes::select_inventory(&mut steam);
 	let Some(preview) = community::fetch(target, key).await else {
 		return Response::redirect_with_status(steam, 302);
 	};

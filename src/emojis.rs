@@ -48,7 +48,7 @@ pub fn section_prefix(section: &str, tint: Tint) -> String {
 	let symbol = match section {
 		"Game hub" | "Games" => GAMES,
 		"Inventory" => INVENTORY,
-		"Workshop" => WORKSHOP,
+		"Workshop" | "Change notes" => WORKSHOP,
 		"Group" => GROUP,
 		"Friends" => FRIENDS,
 		"Screenshot" | "Screenshots" => icon("camera", ""),
@@ -58,7 +58,7 @@ pub fn section_prefix(section: &str, tint: Tint) -> String {
 		"Review" | "Reviews" => STAR,
 		"Discussion" => icon("chat", ""),
 		"Discussions" => icon("forum", ""),
-		"Announcement" => icon("announcement", ""),
+		"Announcement" | "Announcements" => icon("announcement", ""),
 		"Achievements" => TROPHY,
 		"Badges" => MEDAL,
 		"Community Market" | "Market search" | "Market listing" => icon("shop", ""),

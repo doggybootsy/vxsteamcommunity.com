@@ -1,6 +1,6 @@
 use crate::{
 	color::{Tint, fallback_tint},
-	community::Preview,
+	community::{Details, Preview},
 	component::{GalleryImage, community_container, create_container, profile_container},
 	profile::Profile,
 	steam::{Player, WorkshopItem},
@@ -204,7 +204,7 @@ pub fn render_profile(profile: &Profile, steam_url: &str, page_url: &str) -> Str
 		title: profile.player.personaname.clone(),
 		description: profile.description(),
 		description_icon: None,
-		details: crate::community::Details::Standard,
+		details: Details::Standard,
 		image: profile.player.avatarfull.clone().filter(|url| !url.is_empty()),
 	};
 
@@ -219,6 +219,37 @@ pub fn render_community(preview: &Preview, steam_url: &str, page_url: &str, tint
 	community_page(preview, steam_url, page_url, &payload, tint)
 }
 
+// Open Graph clients cannot read Discord's rows. Include the first public item
+// and use its artwork when the page has no image of its own.
+fn community_metadata(preview: &Preview) -> (String, Option<&str>) {
+	let first = match &preview.details {
+		Details::Submissions(rows) => rows.first().map(|r| (&r.title, r.image.as_deref())),
+		Details::Market(rows) => rows.first().map(|r| (&r.name, r.image.as_deref())),
+		Details::Inventory(rows) => rows.first().map(|r| (&r.name, r.image.as_deref())),
+		Details::ReviewList(rows) => rows.first().map(|r| (&r.title, r.image.as_deref())),
+		Details::Badges(rows) => rows.first().map(|r| (&r.name, r.image.as_deref())),
+		Details::Achievements(rows) => rows.first().map(|r| (&r.localized_name, r.icon.as_deref())),
+		Details::Discussions(rows) => rows.first().map(|r| (&r.post.title, None)),
+		Details::Changelog(rows) => rows.first().map(|r| (&r.note, None)),
+		_ => None,
+	};
+	let mut description = preview.description.clone();
+	let mut image = preview.image.as_deref();
+	if let Some((title, artwork)) = first {
+		if !title.is_empty() {
+			if !description.is_empty() {
+				description += " • ";
+			}
+			description += title;
+		}
+		image = image.or(artwork);
+	}
+	if description.is_empty() {
+		description = preview.section.to_owned();
+	}
+	(truncate(&description, MAX_OG_DESCRIPTION_LENGTH), image)
+}
+
 fn community_page(preview: &Preview, steam_url: &str, page_url: &str, payload: &str, tint: Tint) -> String {
 	let mut meta = Meta::default();
 	let kind = match preview.section {
@@ -227,26 +258,35 @@ fn community_page(preview: &Preview, steam_url: &str, page_url: &str, payload: &
 		_ => "website",
 	};
 
-	let description = if preview.description.is_empty() {
-		preview.section
-	} else {
-		&preview.description
-	};
+	let (description, image) = community_metadata(preview);
 
 	meta.add("theme-color", &format!("#{:06x}", tint.rgb));
-	meta.add("description", description);
+	meta.add("description", &description);
 
 	meta.add("og:site_name", "Steam Community");
 	meta.add("og:type", kind);
 	meta.add("og:url", page_url);
 	meta.add("og:title", &preview.title);
-	meta.add("og:description", description);
+	meta.add("og:description", &description);
 
-	meta.add("twitter:card", "summary");
+	let (published, modified) = match &preview.details {
+		Details::Announcement(post) => (post.posted, post.updated),
+		Details::Discussion(post) => (post.originalpost_date, None),
+		_ => (None, None),
+	};
+	if let Some(time) = published.filter(|&time| time > 0) {
+		meta.add("article:published_time", &iso_date(time));
+	}
+	if let Some(time) = modified {
+		meta.add("article:modified_time", &iso_date(time));
+	}
+	let banner = image.is_some()
+		&& matches!(preview.details, Details::Announcement(_) | Details::GameHub { .. } | Details::Reviews { .. });
+	meta.add("twitter:card", if banner { "summary_large_image" } else { "summary" });
 	meta.add("twitter:title", &preview.title);
-	meta.add("twitter:description", description);
+	meta.add("twitter:description", &description);
 
-	if let Some(url) = &preview.image {
+	if let Some(url) = image {
 		meta.add_image(&PreviewImage { url, ..Default::default() }, &preview.title);
 		meta.add("twitter:image", url);
 		meta.add("twitter:image:alt", &preview.title);

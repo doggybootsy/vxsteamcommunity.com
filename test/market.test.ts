@@ -1,0 +1,415 @@
+import { expect, it, vi } from "vite-plus/test";
+import { OPEN, fetchWorker, componentPayload, mockCommunity, profile, redPixel } from "./worker";
+
+function mockInventory(inventory: object) {
+	const requests: Array<Request> = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		const url = new URL(request.url);
+		if (url.hostname === "api.steampowered.com") {
+			const player = { personaname: "Ven", profileurl: profile, communityvisibilitystate: 3 };
+			return Response.json({ response: { players: [player] } });
+		}
+		if (url.hostname === "store.steampowered.com") {
+			return Response.json({ 730: { success: true, data: { name: "Counter-Strike 2" } } });
+		}
+		requests.push(request);
+		return Response.json(inventory);
+	});
+	return requests;
+}
+
+it("links distinct public Community items by asset, class and instance", async () => {
+	const asset = { appid: 753, contextid: "6", assetid: "42", classid: "11", instanceid: "0" };
+	const card = { appid: 753, classid: "11", instanceid: "0", name: "A &amp; B", type: "Card" };
+	const requests = mockInventory({
+		success: 1,
+		total_inventory_count: 1300,
+		assets: [
+			{ ...asset, assetid: "41", contextid: "1" },
+			asset,
+			{ ...asset, assetid: "43" },
+			{ ...asset, assetid: "44", instanceid: "2" },
+		],
+		descriptions: [
+			{ ...card, name: "Other", instanceid: "2", icon_url: "https://example.com/tracker" },
+			{ ...card, icon_url: "icon-_123" },
+			{ ...card, classid: "12", name: "Unowned item" },
+		],
+	});
+	const html = await (await fetchWorker("https://example.com/profiles/765/inventory/")).text();
+	expect(requests).toHaveLength(1);
+	expect(requests[0].url).toBe("https://steamcommunity.com/inventory/765/753/6?l=english&count=12");
+	expect(requests[0].headers.has("cookie")).toBe(false);
+	const payload = componentPayload(html);
+	const { components } = JSON.parse(payload).component;
+	expect(components[0].content).toContain("1,300 Steam Community items");
+	expect(components[2].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/icon-_123/128fx128f",
+	);
+	expect(components[2].components[0].content).toContain(
+		"[A & B](https://steamcommunity.com/profiles/765/inventory/#753_6_42)",
+	);
+	expect(components[4].content).toContain(
+		"[Other](https://steamcommunity.com/profiles/765/inventory/#753_6_44)",
+	);
+	expect(payload).not.toMatch(/Unowned item|tracker|#753_6_4[13]/);
+	expect(payload).toContain(OPEN + "profiles/765/inventory/");
+});
+
+it("uses the Market name and large icon for incomplete inventory descriptions", async () => {
+	const asset = { appid: 753, classid: "11", instanceid: "0" };
+	mockInventory({
+		success: 1,
+		total_inventory_count: 1,
+		assets: [{ ...asset, contextid: "6", assetid: "42" }],
+		descriptions: [
+			{
+				...asset,
+				name: null,
+				market_name: "Card &amp; Frame",
+				type: null,
+				icon_url: null,
+				icon_url_large: "card-large",
+			},
+		],
+	});
+	const html = await (await fetchWorker("https://example.com/profiles/765/inventory/")).text();
+	const { components } = JSON.parse(componentPayload(html)).component;
+	expect(components[2].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/card-large/128fx128f",
+	);
+	expect(components[2].components[0].content).toContain(
+		"[Card & Frame](https://steamcommunity.com/profiles/765/inventory/#753_6_42)",
+	);
+});
+
+it.each([0, 1])(
+	"only reports zero Community items for a successful response (%i)",
+	async (success) => {
+		mockInventory({ success, total_inventory_count: 0 });
+		const html = await (await fetchWorker("https://example.com/profiles/765/inventory/")).text();
+		expect(componentPayload(html).includes("0 Steam Community items")).toBe(success === 1);
+	},
+);
+
+it("skips inventory lookup when the profile is private", async () => {
+	const requests = mockCommunity({ visibility: 1 });
+	const html = await (await fetchWorker("https://example.com/id/Vendicated/inventory/")).text();
+	expect(componentPayload(html)).toContain("Private profile");
+	expect(requests.some((url) => url.pathname.startsWith("/inventory/"))).toBe(false);
+});
+
+it.each([
+	["appid=730", 730, "2"],
+	["appid=570", 570, "2"],
+	["appid=440", 440, "2"],
+	["appid=252490", 252_490, "2"],
+	["appid=123&contextid=9", 123, "9"],
+])("scopes public inventory previews and links to %s", async (query, appid, contextid) => {
+	const asset = { appid, contextid, assetid: "21", classid: "1", instanceid: "0" };
+	const description = { appid, classid: "1", instanceid: "0", name: "Sword" };
+	const requests = mockInventory({
+		success: 1,
+		total_inventory_count: 1,
+		assets: [{ ...asset, contextid: "6", assetid: "17" }, asset],
+		descriptions: [{ ...description, appid: 753, name: "Wrong app" }, description],
+	});
+	const path = "profiles/765/inventory/?" + query;
+	const html = await (await fetchWorker("https://example.com/" + path)).text();
+	const inventory = requests.find((req) => req.url.includes("/inventory/"));
+	expect(inventory?.url).toBe(
+		`https://steamcommunity.com/inventory/765/${appid}/${contextid}?l=english&count=12`,
+	);
+	const payload = componentPayload(html);
+	const game = appid === 730 ? "Counter-Strike 2" : `App ${appid}`;
+	expect(payload).toContain(`${game} • Context ${contextid} • 1 item`);
+	expect(payload).toContain(
+		`[Sword](https://steamcommunity.com/profiles/765/inventory/#${appid}_${contextid}_21)`,
+	);
+	expect(payload).not.toMatch(/Steam Community items|Wrong app|_17/);
+	expect(payload).toContain(OPEN + path);
+});
+
+it.each(["appid=123", "appid=0", "appid=730&contextid=0", "appid=bad"])(
+	"redirects unsupported inventory filters without a lookup for %s",
+	async (query) => {
+		const fetch = vi.fn();
+		vi.stubGlobal("fetch", fetch);
+		const path = "profiles/765/inventory/?" + query;
+		const response = await fetchWorker("https://example.com/" + path);
+		expect(response.status).toBe(302);
+		expect(response.headers.get("location")).toBe("https://steamcommunity.com/" + path);
+		expect(fetch).not.toHaveBeenCalled();
+	},
+);
+
+function mockListing(description: object, prices: object) {
+	const requests: Array<Request> = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		const url = new URL(request.url);
+		requests.push(request);
+		switch (url.pathname) {
+			case "/api/appdetails":
+				return Response.json({ 730: { success: true, data: { name: "Counter-Strike 2" } } });
+			case "/market/actions":
+				return Response.json({ data: description });
+			case "/market/priceoverview/":
+				return Response.json(prices);
+			default:
+				return redPixel();
+		}
+	});
+	return requests;
+}
+
+it("fetches exact Market metadata, USD prices and daily volume independently", async () => {
+	const hash = "AK-47 | A & B (Field-Tested)";
+	const requests = mockListing(
+		{
+			appid: 730,
+			market_hash_name: hash,
+			market_name: "AK-47 | A &amp; B (Field-Tested)",
+			type: "Rifle",
+			icon_url: "rifle123",
+			tags: [{ category: "Rarity", localized_tag_name: "Classified" }],
+		},
+		{ success: true, lowest_price: "$3.00", median_price: "$5.00", volume: "1,200" },
+	);
+	const path = "market/listings/730/" + encodeURIComponent(hash);
+	const html = await (await fetchWorker("https://example.com/" + path)).text();
+	const action = requests.find((req) => req.url.includes("/market/actions"));
+	const params = new URL(action?.url ?? "").searchParams;
+	expect(params.get("q")).toBe("QueryDescription");
+	expect(JSON.parse(params.get("qp") ?? "")).toEqual([730, hash, null]);
+	expect(action?.headers.get("x-valve-request-type")).toBe("queryAction");
+	expect(requests.every((r) => !r.url.includes("test-key") && !r.headers.has("cookie"))).toBe(true);
+	const { components } = JSON.parse(componentPayload(html)).component;
+	expect(components[0].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/rifle123/128fx128f",
+	);
+	expect(components[0].components[0].content).toContain("Rifle • Classified");
+	expect(components[2].content).toBe("Lowest $3.00 USD • Median $5.00 USD • 1,200 sold in 24h");
+});
+
+it("shows a Market group with a missing group name, large artwork and numeric volume", async () => {
+	mockListing(
+		{
+			appid: 730,
+			market_bucket_group_id: "G123",
+			market_bucket_group_name: null,
+			market_name: "Red &amp; Blue",
+			icon_url: "small",
+			icon_url_large: "large",
+			tags: null,
+		},
+		{ success: true, volume: 1234, lowest_price: "$2.00" },
+	);
+	const html = await (await fetchWorker("https://example.com/market/listings/730/G123")).text();
+	const { components } = JSON.parse(componentPayload(html)).component;
+	expect(components[0].components[0].content).toContain("Red & Blue");
+	expect(components[0].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/large/512fx512f",
+	);
+	expect(components[2].content).toBe("Lowest $2.00 USD • 1,234 sold in 24h");
+});
+
+it("uses Market group metadata when price history is unavailable", async () => {
+	mockListing(
+		{ appid: 730, market_bucket_group_id: "G123", market_bucket_group_name: "All Hats" },
+		{ success: false },
+	);
+	const html = await (await fetchWorker("https://example.com/market/listings/730/G123")).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("All Hats");
+	expect(payload).not.toMatch(/Lowest|Median|sold in 24h/);
+});
+
+it.each([
+	[440, "Item"],
+	[730, "Other"],
+])("discards unrelated Market metadata from app %i for %s", async (appid, hash) => {
+	mockListing(
+		{ appid, market_hash_name: hash, market_name: "Wrong item", icon_url: "wrong123" },
+		{ success: true, lowest_price: "$2.00" },
+	);
+	const html = await (await fetchWorker("https://example.com/market/listings/730/Item")).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("Lowest $2.00 USD");
+	expect(payload).not.toMatch(/Wrong item|wrong123/);
+});
+
+function mockMarket(results: Array<object>, total = results.length) {
+	const requests: Array<Request> = [];
+	vi.stubGlobal("fetch", async (request: Request) => {
+		const url = new URL(request.url);
+		if (url.origin + url.pathname === "https://store.steampowered.com/api/appdetails") {
+			return Response.json({ 730: { success: true, data: { name: "Counter-Strike 2" } } });
+		}
+		requests.push(request);
+		return Response.json({ data: { total_count: total, results } });
+	});
+	return requests;
+}
+
+const marketItem = {
+	strHash: "Hat #1 / (Blue)",
+	cSellOrders: 1800,
+	strMinSellSubtotal: "$0.25",
+	asset_description: { appid: 730, market_name: "Blue Hat", icon_url: "abcd-_123" },
+};
+
+it.each([
+	["market/", undefined, undefined],
+	["market/app/730", 730, undefined],
+	["market/search?q=blue%26red", undefined, "blue&red"],
+	["market/search?q=blue+hat&appid=730", 730, "blue hat"],
+])("shows public Market listings on %s", async (path, appid, query) => {
+	const requests = mockMarket([marketItem], 1200);
+	const html = await (await fetchWorker("https://example.com/" + path)).text();
+	expect(requests).toHaveLength(1);
+	const request = requests[0];
+	const url = new URL(request.url);
+	expect(url.origin + url.pathname).toBe("https://steamcommunity.com/market/actions");
+	expect(url.searchParams.get("q")).toBe("Search");
+	expect(request.headers.get("x-valve-request-type")).toBe("queryAction");
+	expect(request.headers.has("cookie")).toBe(false);
+	expect(request.url).not.toContain("test-key");
+	const [input] = JSON.parse(url.searchParams.get("qp") ?? "");
+	expect(input).toMatchObject({ count: 3, start: 0 });
+	expect(input.appid).toBe(appid);
+	expect(input.strQuery).toBe(query);
+	const payload = componentPayload(html);
+	const { components } = JSON.parse(payload).component;
+	expect(components[0].content).toContain(appid ? "Counter-Strike 2" : "Steam Community Market");
+	expect(components[0].content).toContain("1,200 items" + (query ? ` for “${query}”` : ""));
+	expect(components[2].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/abcd-_123/128fx128f",
+	);
+	const text = components[2].components[0].content;
+	expect(text).toContain(
+		"[Blue Hat](https://steamcommunity.com/market/listings/730/Hat%20%231%20%2F%20%28Blue%29)",
+	);
+	expect(text).toContain("From $0.25 • 1,800 listings");
+	expect(payload).toContain(OPEN + path);
+});
+
+it("skips unrelated listings and uses group names and IDs for grouped Market items", async () => {
+	mockMarket([
+		{ ...marketItem, asset_description: { appid: 440, market_name: "Other game" } },
+		{ ...marketItem, strHash: ".." },
+		{
+			...marketItem,
+			strHash: "G123",
+			cSellOrders: 0,
+			asset_description: {
+				...marketItem.asset_description,
+				market_bucket_group_name: "All Hats",
+				icon_url: "https://example.com/tracker.png",
+			},
+		},
+	]);
+	const html = await (await fetchWorker("https://example.com/market/app/730")).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("[All Hats](https://steamcommunity.com/market/listings/730/G123)");
+	expect(payload).toContain("0 listings");
+	expect(payload).not.toMatch(/Other game|Blue Hat|tracker|\$0\.25/);
+});
+
+it("uses matching game and asset metadata when the Store and Market names are missing", async () => {
+	mockMarket([
+		{
+			strHash: "G123",
+			app: { appid: 440, strName: "Team Fortress 2" },
+			asset_description: {
+				appid: 440,
+				market_bucket_group_name: null,
+				market_name: null,
+				name: "Blue Hat",
+				icon_url: "https://example.com/tracker",
+				icon_url_large: "hat_large",
+			},
+		},
+	]);
+	const html = await (await fetchWorker("https://example.com/market/app/440")).text();
+	const { components } = JSON.parse(componentPayload(html)).component;
+	expect(components[0].content).toContain("Team Fortress 2 :: Community Market");
+	expect(components[2].components[0].content).toContain(
+		"[Blue Hat](https://steamcommunity.com/market/listings/440/G123)",
+	);
+	expect(components[2].accessory.media.url).toBe(
+		"https://community.fastly.steamstatic.com/economy/image/hat_large/128fx128f",
+	);
+});
+
+it("retains a complete listing link when encoded Market names exceed Discord's budget", async () => {
+	const hashes = ["青", "赤", "緑"].map((color) => color.repeat(100));
+	mockMarket(hashes.map((strHash) => ({ ...marketItem, strHash })));
+	const html = await (await fetchWorker("https://example.com/market/")).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("3 items");
+	expect(payload).toContain(
+		`[Blue Hat](https://steamcommunity.com/market/listings/730/${encodeURIComponent(hashes[0])})`,
+	);
+	expect(payload).toContain(OPEN + "market/");
+});
+
+it("distinguishes an empty Market search from an unavailable search", async () => {
+	mockMarket([]);
+	const html = await (await fetchWorker("https://example.com/market/search?q=missing")).text();
+	expect(componentPayload(html)).toContain("No items found for “missing”");
+});
+
+it("opens the selected inventory in Steam and the browser", async () => {
+	const path = "profiles/765/inventory/?appid=730";
+	const destination = "https://steamcommunity.com/" + path + "#730_2";
+	const open = await (await fetchWorker(OPEN + path)).text();
+	expect(open).toContain(`href="steam://openurl/${destination}"`);
+	mockInventory({ success: 1, total_inventory_count: 0 });
+	const html = await (await fetchWorker("https://example.com/" + path)).text();
+	expect(html).toContain(`content="0; url=${destination}"`);
+});
+
+it("drops oversized listing artwork before the listing title, price or launch URL", async () => {
+	const hash = "剣".repeat(185);
+	mockListing(
+		{
+			appid: 730,
+			market_hash_name: hash,
+			market_name: "Ancient sword",
+			icon_url_large: "a".repeat(1024),
+		},
+		{ success: true, lowest_price: "$10.00" },
+	);
+	const path = "market/listings/730/" + encodeURIComponent(hash);
+	const html = await (await fetchWorker("https://example.com/" + path)).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("Ancient sword");
+	expect(payload).toContain("Lowest $10.00 USD");
+	expect(payload).toContain(OPEN + path);
+	expect(payload).not.toContain("/economy/image/");
+	expect(html).toContain('property="og:image"');
+});
+
+it("keeps available pricing when item descriptions are rate-limited", async () => {
+	vi.stubGlobal("fetch", async (request: Request) =>
+		request.url.includes("/priceoverview/")
+			? Response.json({ success: true, median_price: "$1.25" })
+			: new Response(null, { status: 429 }),
+	);
+	const html = await (
+		await fetchWorker("https://example.com/market/listings/730/Blue%20Hat")
+	).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("Blue Hat");
+	expect(payload).toContain("Median $1.25 USD");
+	expect(payload).not.toMatch(/Lowest|sold in 24h/);
+});
+
+it("keeps a Market search destination without claiming an empty result on HTTP 429", async () => {
+	vi.stubGlobal("fetch", async () => new Response(null, { status: 429 }));
+	const html = await (await fetchWorker("https://example.com/market/search?q=blue+hat")).text();
+	const payload = componentPayload(html);
+	expect(payload).toContain("Search results for blue hat");
+	expect(payload).not.toContain("No items found");
+	expect(payload).toContain(OPEN + "market/search?q=blue+hat");
+});

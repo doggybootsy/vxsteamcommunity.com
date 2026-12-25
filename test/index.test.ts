@@ -1,5 +1,15 @@
-import { env, exports } from "cloudflare:workers";
-import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
+import {
+	OPEN,
+	fetchWorker,
+	componentPayload,
+	mockCommunity,
+	mockProfile,
+	preview,
+	profile,
+	redPixel,
+} from "./worker";
+
 import emojiIds from "../src/emoji-ids.json";
 
 const emojis: Record<string, string> = emojiIds;
@@ -8,11 +18,11 @@ function inlineEmoji(name: string) {
 	return id ? `<:i_${name}:${id}> ` : "";
 }
 
-const OPEN = "https://example.com/open/";
 const ITEM_URL = "https://example.com/sharedfiles/filedetails/?id=123";
 
 const item = {
 	result: 1,
+	visibility: 0,
 	creator: "765",
 	consumer_app_id: 4000,
 	app_name: "Garry's Mod",
@@ -39,22 +49,6 @@ function mockSteam(details: object): void {
 	});
 }
 
-async function fetchWorker(url: string): Promise<Response> {
-	if (!exports.default) {
-		throw new Error("The Worker has no default export");
-	}
-
-	return exports.default.fetch(url, { redirect: "manual" });
-}
-
-beforeEach(() => {
-	Object.assign(env, { STEAM_API_KEY: "test-key" });
-});
-
-afterEach(() => {
-	vi.unstubAllGlobals();
-});
-
 it("serves the homepage", async () => {
 	const response = await fetchWorker("https://example.com/");
 	expect(response.status).toBe(200);
@@ -66,14 +60,18 @@ it("serves the homepage", async () => {
 it("serves public files directly without rendering Markdown or contacting Steam", async () => {
 	const fetch = vi.fn();
 	vi.stubGlobal("fetch", fetch);
-	const latest = await fetchWorker("https://example.com/public/privacy/latest");
-	expect(latest.status).toBe(200);
-	const date = (await latest.text()).trim();
+	const manifest = await fetchWorker("https://example.com/public/privacy/info");
+	expect(manifest.status).toBe(200);
+	const { latest: date, policies } = await manifest.json<{
+		latest: string;
+		policies: Array<string>;
+	}>();
 	expect(date).toBe("2026-24-12");
+	expect(policies).toContain(date);
 
 	const policy = await fetchWorker("https://example.com/public/privacy/" + date + ".md?v=1");
 	expect(policy.status).toBe(200);
-	expect(await policy.text()).toMatch(/^# Privacy policy/);
+	expect(await policy.text()).toContain("## Test section");
 	expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -93,7 +91,8 @@ it.each(["/privacy", "/privacy/"])("serves %s locally without contacting Steam",
 	expect(response.status).toBe(200);
 	const html = await response.text();
 	expect(html).toContain("<title>Privacy policy · 2026-24-12 · vxsteamcommunity.com</title>");
-	expect(html).toContain("<h1>Privacy policy</h1>");
+	expect(html).toContain("<h1>Privacy Policy</h1>");
+	expect(html).toContain("<strong>Last updated December 24, 2026</strong>");
 	expect(html).toContain("<h2>Test section</h2>");
 	expect(html).toContain("<li><strong>Bold</strong></li>");
 	expect(html).toContain('<a href="/">Home</a>');
@@ -164,66 +163,28 @@ it("renders a link preview page for workshop items", async () => {
 	expect(payload?.[1]).toContain(String.raw`**bold** \u003c/script>`);
 });
 
+it.each([
+	{ visibility: 1 },
+	{ visibility: undefined },
+	{ banned: true },
+	{ publishedfileid: "987" },
+])("skips author and artwork requests for inaccessible files %j", async (overrides) => {
+	const fetch = vi.fn(async () =>
+		Response.json({ response: { publishedfiledetails: [{ ...item, ...overrides }] } }),
+	);
+	vi.stubGlobal("fetch", fetch);
+	const response = await fetchWorker(ITEM_URL);
+	expect(response.status).toBe(404);
+	expect(fetch).toHaveBeenCalledTimes(1);
+	expect(await response.text()).not.toContain(item.title);
+});
+
 it("responds with a 404 when Steam doesn't have the item", async () => {
 	mockSteam({ result: 9 });
 
 	const response = await fetchWorker(ITEM_URL);
 	expect(response.status).toBe(404);
 });
-
-const profile = "https://steamcommunity.com/id/Vendicated/";
-const preview = "https://example.com/id/Vendicated/";
-
-function redPixel() {
-	// A single opaque red pixel.
-	return new Response(
-		Uint8Array.from(
-			atob(
-				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
-			),
-			(c) => c.charCodeAt(0),
-		),
-		{ headers: { "Content-Type": "image/png" } },
-	);
-}
-
-function mockProfile(player: object | null, extras?: (url: URL) => Response) {
-	const calls: Array<URL> = [];
-	vi.stubGlobal("fetch", async (request: Request) => {
-		const url = new URL(request.url);
-		calls.push(url);
-		if (url.hostname === "steamcommunity.com") {
-			expect(url.href).toBe("https://steamcommunity.com/profiles/765/?xml=1");
-			return extras?.(url) ?? new Response(null, { status: 403 });
-		}
-		if (url.hostname === "avatars.steamstatic.com") {
-			expect(url.searchParams.has("key")).toBe(false);
-			return extras?.(url) ?? new Response(null, { status: 404 });
-		}
-		expect(url.hostname).toBe("api.steampowered.com");
-		expect(url.searchParams.get("key")).toBe("test-key");
-		if (url.pathname === "/ISteamUser/ResolveVanityURL/v1/") {
-			expect(url.searchParams.get("vanityurl")).toBe("Vendicated");
-			return Response.json({ response: player ? { success: 1, steamid: "765" } : { success: 42 } });
-		}
-		if (url.pathname === "/ISteamUser/GetPlayerSummaries/v2/") {
-			expect(url.searchParams.get("steamids")).toBe("765");
-			return Response.json({ response: { players: [player] } });
-		}
-		expect(url.searchParams.get("steamid")).toBe("765");
-		return extras?.(url) ?? new Response(null, { status: 403 });
-	});
-	return calls;
-}
-
-function profilePayload(html: string) {
-	const payload =
-		/<script id="discord:component-embed" type="application\/json">(.*?)<\/script>/.exec(
-			html,
-		)?.[1] ?? "";
-	expect(new TextEncoder().encode(payload).length).toBeLessThanOrEqual(3000);
-	return payload;
-}
 
 it("shows a public profile's bio, animated avatar, badges and three most played games", async () => {
 	mockProfile(
@@ -284,7 +245,7 @@ it("shows a public profile's bio, animated avatar, badges and three most played 
 		},
 	);
 	const html = await (await fetchWorker(preview + "?tracking=test")).text();
-	const card = JSON.parse(profilePayload(html)).component;
+	const card = JSON.parse(componentPayload(html)).component;
 	expect(card.accent_color).toBe(0xff_70_75);
 	expect(html).toContain('name="theme-color" content="#ff7075"');
 	expect(card.components[0].accessory.media.url).toContain("/items/730/animated.gif");
@@ -359,11 +320,11 @@ it("skips public details for private accounts", async () => {
 	});
 	const html = await (await fetchWorker("https://example.com/profiles/765/")).text();
 	expect(calls).toHaveLength(1);
-	expect(JSON.parse(profilePayload(html)).component.components[0].content).toContain(
+	expect(JSON.parse(componentPayload(html)).component.components[0].content).toContain(
 		`${inlineEmoji("sky_lock")}Private profile`,
 	);
 	expect(html).not.toMatch(/Hidden game|Member since|Offline|myworkshopfiles/);
-	expect(JSON.parse(profilePayload(html)).component.components[1].components).toHaveLength(1);
+	expect(JSON.parse(componentPayload(html)).component.components[1].components).toHaveLength(1);
 });
 
 it("keeps the profile when optional API calls fail", async () => {
@@ -376,7 +337,7 @@ it("keeps the profile when optional API calls fail", async () => {
 	});
 	const html = await (await fetchWorker(preview)).text();
 	expect(calls).toHaveLength(8);
-	expect(JSON.parse(profilePayload(html)).component.accent_color).toBe(0x66_c0_f4);
+	expect(JSON.parse(componentPayload(html)).component.accent_color).toBe(0x66_c0_f4);
 	expect(html).toContain("Playing **Portal 2**");
 	expect(html).not.toMatch(/Recent Activity|Level 0|0 badges/);
 });
@@ -405,7 +366,7 @@ it("fits the Discord payload budget even after escaping long Markdown text", asy
 		});
 	});
 	const html = await (await fetchWorker(preview)).text();
-	expect(JSON.parse(profilePayload(html)).component.components[0].content).toContain("Ven");
+	expect(JSON.parse(componentPayload(html)).component.components[0].content).toContain("Ven");
 });
 
 it("renders a custom Steam profile and redirects to Steam", async () => {
@@ -458,7 +419,8 @@ it("decodes Steam entities once before formatting Discord and Open Graph text", 
 		file_description: "[b]It&#39;s &#x201C;good&#x201D;[/b] &unknown; &amp;quot; &lt;/script&gt;",
 	});
 	const html = await (await fetchWorker(ITEM_URL)).text();
-	const parts: Array<{ content?: string }> = JSON.parse(profilePayload(html)).component.components;
+	const parts: Array<{ content?: string }> = JSON.parse(componentPayload(html)).component
+		.components;
 	const content = parts.map((part) => part.content).join("\n");
 	expect(content).toContain('A & B "Mod"');
 	expect(content).toContain("**It's “good”** &unknown; &quot; </script>");
@@ -473,126 +435,12 @@ it("supports the Workshop alias and displays shared screenshots without subscrib
 	);
 	expect(html).toContain('<meta property="og:title" content="Screenshot">');
 	expect(html).toContain('<meta name="twitter:data2" content="1,234">');
-	expect(JSON.parse(profilePayload(html)).component.components[1].content).toContain(
+	expect(JSON.parse(componentPayload(html)).component.components[1].content).toContain(
 		`${inlineEmoji("red_camera")}Screenshot • ${inlineEmoji("red_eye")}1.2K views`,
 	);
 	expect(html).not.toContain("subscribers");
 	expect(html).not.toContain("Changelog");
 });
-
-const groupResponse = `<?xml version="1.0"?><memberList>
-	<groupID64>103582791432902485</groupID64>
-	<groupDetails><groupName><![CDATA[A & B]]></groupName>
-	<headline>Public group</headline><memberCount>1234</memberCount>
-	<avatarFull>https://example.com/img.jpg</avatarFull></groupDetails>
-</memberList>`;
-
-function mockCommunity({
-	visibility = 3,
-	files = [] as Array<object>,
-	reviewers = [] as Array<object>,
-} = {}) {
-	const requests: Array<URL> = [];
-	vi.stubGlobal("fetch", async (request: Request) => {
-		const url = new URL(request.url);
-		requests.push(url);
-		const params = url.searchParams;
-		const api = url.hostname === "api.steampowered.com";
-		expect(request.headers.has("cookie")).toBe(false);
-		expect(params.get("key")).toBe(api ? "test-key" : null);
-		expect(url.href.includes("test-key")).toBe(api);
-		expect(params.has("tracking")).toBe(false);
-		switch (url.origin + url.pathname) {
-			case "https://shared.fastly.steamstatic.com/red.png":
-				return redPixel();
-			case "https://store.steampowered.com/api/appdetails":
-				expect(params.get("appids")).toBe("730");
-				return Response.json({
-					730: {
-						success: true,
-						data: {
-							name: "Counter-Strike 2",
-							short_description: "A & B",
-							header_image: "https://shared.fastly.steamstatic.com/red.png",
-						},
-					},
-				});
-			case "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/":
-				return Response.json({
-					response: {
-						success: 1,
-						steamid: params.get("url_type") === "2" ? "103582791433666425" : "765",
-					},
-				});
-			case "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/":
-				return Response.json({
-					response: {
-						players: [
-							{ personaname: "Ven", profileurl: profile, communityvisibilitystate: visibility },
-						],
-					},
-				});
-			case "https://api.steampowered.com/IPublishedFileService/GetUserFiles/v1/":
-				return Response.json({ response: { total: files.length, publishedfiledetails: files } });
-			case "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/":
-				return Response.json({
-					response: {
-						query_summary: {
-							total_reviews: 1000,
-							total_positive: 825,
-							review_score_desc: "Very Positive",
-						},
-						reviews: reviewers,
-					},
-				});
-			case "https://steamcommunity.com/ogg/730/memberslistxml/":
-			case "https://steamcommunity.com/ogg/753/memberslistxml/":
-			case "https://steamcommunity.com/groups/test/memberslistxml/":
-				expect(params.get("xml")).toBe("1");
-				return new Response(groupResponse, { headers: { "Content-Type": "application/xml" } });
-			case "https://api.steampowered.com/IForumsService/GetTopicDetails/v1/":
-				expect(JSON.parse(params.get("input_json") ?? "")).toMatchObject({
-					steamid: "103582791432902485",
-					gidfeature: "0",
-					gidtopics: ["42"],
-				});
-				return Response.json({
-					response: {
-						forum_details: { is_public_forum: true },
-						topics: [
-							{
-								gidforumtopic: "42",
-								title: "Topic",
-								originalpost_accountid: 1,
-								full_text: "[b]First post[/b]",
-							},
-						],
-					},
-				});
-			case "https://store.steampowered.com/events/ajaxgetpartnerevent":
-				expect(params.get("announcement_gid")).toBe("42");
-				expect(params.get("clan_accountid")).toBe("4145017");
-				return Response.json({
-					success: 1,
-					event: {
-						announcement_body: {
-							gid: "42",
-							clanid: "4145017",
-							headline: "Event",
-							body: "[p]Event details[/p]",
-						},
-					},
-				});
-			case "https://steamcommunity.com/market/priceoverview/":
-				expect(params.get("market_hash_name")).toBe("AK-47 | Redline (Field-Tested)");
-				expect(params.get("currency")).toBe("1");
-				return Response.json({ success: true, lowest_price: "$8.00", median_price: "$9.00" });
-			default:
-				throw new Error("Unexpected request for " + url.pathname);
-		}
-	});
-	return requests;
-}
 
 it.each([
 	["app/730/images/", "red_paintpalette", "Artwork"],
@@ -608,35 +456,8 @@ it.each([
 ])("shows the default icon on %s", async (path, key, label) => {
 	mockCommunity();
 	const html = await (await fetchWorker("https://example.com/" + path)).text();
-	const card = JSON.parse(profilePayload(html)).component;
+	const card = JSON.parse(componentPayload(html)).component;
 	expect(JSON.stringify(card)).toContain(inlineEmoji(key) + label);
-});
-
-const publishedFile = {
-	result: 1,
-	publishedfileid: "123",
-	creator: "765",
-	title: "The first map",
-	visibility: 0,
-	app_name: "Counter-Strike 2",
-	consumer_appid: 730,
-};
-
-it("keeps Workshop filters and ignores unrelated query fields and anchors", async () => {
-	const requests = mockCommunity({ files: [publishedFile] });
-	const path =
-		"id//Vendicated///myworkshopfiles//?tracking=x&section=guides&appid=730&p=2&foo=bar#123";
-	const html = await (await fetchWorker("https://example.com/" + path)).text();
-	const api = requests.find((request) => request.pathname.endsWith("/GetUserFiles/v1/"));
-	expect(JSON.parse(api?.searchParams.get("input_json") ?? "")).toMatchObject({
-		appid: 730,
-		filetype: 10,
-		page: 2,
-	});
-	expect(profilePayload(html)).toContain("The first map");
-	expect(html).toContain(
-		"https://steamcommunity.com/id/Vendicated/myworkshopfiles/?tracking=x&amp;section=guides",
-	);
 });
 
 it("keeps profile actions clean with duplicate slashes, a query and an anchor", async () => {
@@ -644,7 +465,7 @@ it("keeps profile actions clean with duplicate slashes, a query and an anchor", 
 	const html = await (
 		await fetchWorker("https://example.com//id///Vendicated///?ref=foo#inventory")
 	).text();
-	const payload = profilePayload(html);
+	const payload = componentPayload(html);
 	expect(payload).toContain(OPEN + "id/Vendicated/games/");
 	expect(payload).not.toMatch(/ref=foo|#inventory/);
 });
@@ -654,14 +475,14 @@ it("handles a slash after a shared file ID without rewriting other query values"
 	const html = await (
 		await fetchWorker("https://example.com/sharedfiles//filedetails///?src=a//b&id=123/#comments")
 	).text();
-	expect(profilePayload(html)).toContain(OPEN + "sharedfiles/filedetails/?src=a//b&id=123");
+	expect(componentPayload(html)).toContain(OPEN + "sharedfiles/filedetails/?src=a//b&id=123");
 });
 
 it("keeps the file ID when a long tracking query would overflow the card", async () => {
 	mockSteam(item);
 	const query = "tracking=" + "x".repeat(3500);
 	const html = await (await fetchWorker(ITEM_URL + "&" + query)).text();
-	const payload = profilePayload(html);
+	const payload = componentPayload(html);
 	expect(payload).toContain(OPEN + "sharedfiles/filedetails/?id=123");
 	expect(payload).not.toContain("tracking=");
 	expect(html).toContain("https://steamcommunity.com/sharedfiles/filedetails/?id=123&amp;" + query);
@@ -676,146 +497,13 @@ it("normalizes Steam launch paths while retaining encoded query data", async () 
 	);
 });
 
-it.each([
-	["id/Vendicated/myworkshopfiles", 0, 0, "Workshop"],
-	["profiles/765/myworkshopfiles/?appid=730", 730, 0, "Workshop for Counter-Strike 2"],
-	[
-		"profiles/765/myworkshopfiles/?section=guides&appid=730",
-		730,
-		10,
-		"Guides for Counter-Strike 2",
-	],
-	["id/Vendicated/myworkshopfiles/?section=collections", 0, 1, "Collection"],
-	["id/Vendicated/images/", 0, 2, "Artwork"],
-	["profiles/765/videos/", 0, 3, "Videos"],
-	["profiles/765/screenshots/", 0, 4, "Screenshots"],
-])("links public submissions on %s", async (path, appid, filetype, section) => {
-	const requests = mockCommunity({ files: [publishedFile] });
-	const html = await (await fetchWorker("https://example.com/" + path)).text();
-	const url = requests.find((r) => r.pathname.endsWith("/GetUserFiles/v1/"));
-	expect(JSON.parse(url?.searchParams.get("input_json") ?? "")).toMatchObject({
-		steamid: "765",
-		appid,
-		filetype,
-		numperpage: 3,
-		type: "myfiles",
-	});
-	expect(html).toContain(`<meta property="og:title" content="Ven’s ${section}">`);
-	const payload = profilePayload(html);
-	expect(payload).toContain("1 public item");
-	expect(payload).toContain(
-		"[The first map](https://steamcommunity.com/sharedfiles/filedetails/?id=123)",
-	);
-	expect(payload).toContain(OPEN + path);
-});
-
-it("renders artwork and stats beside each Workshop item, with a text fallback", async () => {
-	const image = "https://images.steamusercontent.com/ugc/123/preview/";
-	mockCommunity({
-		files: [
-			{
-				...publishedFile,
-				preview_url: image,
-				subscriptions: 2400,
-				favorited: 70,
-				time_updated: 1_700_000_000,
-			},
-			{
-				...publishedFile,
-				publishedfileid: "456",
-				title: "Another map",
-				preview_url: "https://example.com/tracker.png",
-			},
-		],
-	});
-	const html = await (
-		await fetchWorker("https://example.com/id/Vendicated/myworkshopfiles/")
-	).text();
-	const { components } = JSON.parse(profilePayload(html)).component;
-	expect(components[2].accessory.media.url).toBe(image);
-	const text = components[2].components[0].content;
-	expect(text).toContain("2.4K subscribers");
-	expect(text).toContain("70 favorites");
-	expect(text).toContain("Updated <t:1700000000:R>");
-	expect(components[4].content).toContain("Another map");
-	expect(html).not.toContain("tracker.png");
-});
-
-it("separates the full game rating from the sample of latest reviews", async () => {
-	mockCommunity({
-		reviewers: [true, false].map((voted_up, i) => ({
-			author: { steamid: String(i + 1) },
-			review: "unquoted",
-			voted_up,
-		})),
-	});
-	const html = await (await fetchWorker("https://example.com/app/730/reviews/")).text();
-	const { components } = JSON.parse(profilePayload(html)).component;
-	expect(components[1].items[0].media.url).toBe("https://shared.fastly.steamstatic.com/red.png");
-	expect(components[2].content).toContain("### Very Positive");
-	expect(components[2].content).toContain("**83%** positive across **1,000** reviews");
-	expect(components[4].content).toContain("Latest 2 reviews • **50%** positive");
-	expect(html).not.toContain("unquoted");
-});
-
-it("does not link private, banned or unrelated uploads", async () => {
-	mockCommunity({
-		files: [
-			{ ...publishedFile, visibility: 1 },
-			{ ...publishedFile, banned: true },
-			{ ...publishedFile, creator: "999" },
-		],
-	});
-	const html = await (
-		await fetchWorker("https://example.com/id/Vendicated/myworkshopfiles/")
-	).text();
-	expect(html).not.toContain("The first map");
-	expect(html).not.toContain("3 public items");
-});
-
-it("does not request a private profile's files", async () => {
-	const requests = mockCommunity({ visibility: 1, files: [publishedFile] });
-	const html = await (
-		await fetchWorker("https://example.com/profiles/765/myworkshopfiles/")
-	).text();
-	expect(requests).toHaveLength(1);
-	expect(html).toContain("Private profile");
-	expect(html).not.toContain("The first map");
-});
-
-it("matches only the requested review author and strips BBCode", async () => {
-	const requests = mockCommunity({
-		reviewers: [
-			{ author: { steamid: "999" }, review: "wrong author", voted_up: true },
-			{
-				author: { steamid: "765", playtime_at_review: 65 },
-				review: "[b]Try again[/b]",
-				voted_up: false,
-				votes_up: 15,
-			},
-		],
-	});
-	const html = await (
-		await fetchWorker("https://example.com/profiles/765/recommended/730/")
-	).text();
-	const url = requests.find((r) => r.pathname.endsWith("/GetAppReviews/v1/"));
-	expect(JSON.parse(url?.searchParams.get("input_json") ?? "")).toMatchObject({
-		appid: 730,
-		num_per_page: 100,
-		languages: ["all"],
-	});
-	expect(html).toContain("Not recommended • 1h 5m at review time • 15 found helpful");
-	expect(JSON.parse(profilePayload(html)).component.components[1].content).toBe("> Try again");
-	expect(html).not.toMatch(/wrong author|\[b\]/);
-});
-
 it("uses Steam artwork for community tints and skips third-party images", async () => {
 	const requests = mockCommunity();
 	const game = await (await fetchWorker("https://example.com/app/730/")).text();
-	expect(JSON.parse(profilePayload(game)).component.accent_color).toBe(0xff_70_75);
+	expect(JSON.parse(componentPayload(game)).component.accent_color).toBe(0xff_70_75);
 	expect(game).toContain('name="theme-color" content="#ff7075"');
 	const group = await (await fetchWorker("https://example.com/groups/test/")).text();
-	expect(JSON.parse(profilePayload(group)).component.accent_color).toBe(0x66_c0_f4);
+	expect(JSON.parse(componentPayload(group)).component.accent_color).toBe(0x66_c0_f4);
 	expect(requests.map((url) => url.href)).not.toContain("https://example.com/img.jpg");
 });
 
@@ -828,7 +516,7 @@ it.each([
 	],
 	["id/Vendicated/recommended/", "Ven :: Reviews", "Browse reviews on Steam"],
 	["profiles/765/reviews/", "Ven :: Reviews", "Browse reviews on Steam"],
-	["workshop/browse/?appid=730", "Counter-Strike 2 :: Workshop", "A &amp; B"],
+	["workshop/browse/?appid=730", "Counter-Strike 2 :: Workshop", "No public items found"],
 	[
 		"id/Vendicated/recommended/730/",
 		"Ven :: Review for Counter-Strike 2",
@@ -837,7 +525,7 @@ it.each([
 	["profiles/765/inventory/", "Ven :: Inventory", "Inventory"],
 	["app/730/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
 	["groups/test/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
-	["discussions/forum/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
+	["discussions/forum/0/42/", "Topic :: Steam", "by Ven\nFirst post"],
 	["groups/test/", "A &amp; B", "Public group • 1,234 members"],
 	["groups/steamworks/announcements/detail/42", "Event", "Event details"],
 	[
@@ -899,6 +587,11 @@ it.each([
 	"profiles/765/myworkshopfiles/?browsefilter=mysubscriptions",
 	"id/Vendicated/myworkshopfiles/?section=favorites",
 	"id/Vendicated/myworkshopfiles/?appid=bad",
+	"workshop/browse/?appid=730&browsefilter=mysubscriptions",
+	"workshop/browse/?appid=730&section=private",
+	"profiles/765/gamecards/730/?border=2",
+	"profiles/765/badges/0/",
+	"profiles/765/inventory/?appid=%2B730",
 	"app/730/unknown",
 	"/example.net/",
 ])("redirects %s without making a Steam request", async (path) => {
@@ -965,7 +658,7 @@ it.each([preview, "https://example.com/profiles/765/"])(
 				},
 			});
 		});
-		const activity = async () => profilePayload(await (await fetchWorker(page)).text());
+		const activity = async () => componentPayload(await (await fetchWorker(page)).text());
 		const row = JSON.parse(await activity()).component.components[2];
 		expect(row.accessory.media.url).toBe(
 			"https://example.com/covers/620,42,70,2,10,8,52,730,440.png",

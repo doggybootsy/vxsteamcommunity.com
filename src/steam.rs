@@ -9,6 +9,9 @@ const PLAYER_CACHE_SECONDS: u32 = 30 * 60;
 #[serde(default)]
 pub struct WorkshopItem {
 	pub result: u32,
+	visibility: Option<u32>,
+	banned: bool,
+	publishedfileid: Option<String>,
 	pub file_type: u32,
 	pub views: u64,
 	pub creator: String,
@@ -81,6 +84,7 @@ pub struct Preview {
 
 #[derive(Default, Deserialize)]
 pub struct Player {
+	steamid: Option<String>,
 	#[serde(deserialize_with = "crate::text::steam_text")]
 	pub personaname: String,
 	pub profileurl: String,
@@ -163,6 +167,10 @@ pub async fn get_workshop_item(id: &str, api_key: &str) -> Result<WorkshopItem, 
 	if item.result != 1 {
 		return Err(format!("Steam returned result {} for workshop item {id}", item.result));
 	}
+	if item.visibility != Some(0) || item.banned || item.publishedfileid.as_deref().is_some_and(|file| file != id)
+	{
+		return Err("Workshop item unavailable".to_owned());
+	}
 
 	if item.title.trim().is_empty() {
 		item.title = item.kind().unwrap_or("Workshop item").to_owned();
@@ -182,7 +190,7 @@ pub async fn player_summary(id: &str, api_key: &str, ttl: u32) -> Result<Player,
 	response
 		.players
 		.into_iter()
-		.next()
+		.find(|p| p.steamid.as_deref().is_none_or(|returned| returned == id))
 		.ok_or_else(|| format!("Steam returned no player for {id}"))
 }
 

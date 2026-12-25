@@ -1,4 +1,4 @@
-//! Only profile previews need the extra API calls. Author lookups stay lightweight.
+//! Public profile data shared with the games, badges and friends pages.
 use crate::{
 	color::Tint,
 	emojis, http,
@@ -8,27 +8,67 @@ use crate::{
 use futures_util::future::{join, join3, join4};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
+
+pub const VISIBILITY_SECONDS: u32 = 120;
 
 #[derive(Deserialize)]
-struct Badges {
-	player_level: Option<u32>,
-	badges: Option<Vec<serde::de::IgnoredAny>>,
+pub struct Badges {
+	pub player_level: Option<u32>,
+	pub player_xp: Option<u64>,
+	pub player_xp_needed_to_level_up: Option<u64>,
+	pub badges: Option<Vec<EarnedBadge>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct EarnedBadge {
+	pub badgeid: u32,
+	pub appid: u32,
+	pub level: u32,
+	pub xp: Option<u64>,
+	pub completion_time: u32,
+	pub border_color: u32,
+}
+
+pub async fn badges(id: &str, key: &str) -> Option<Badges> {
+	request("IPlayerService/GetBadges/v1", &[("key", key), ("steamid", id)], 1800)
+		.await
+		.ok()
 }
 
 #[derive(Deserialize)]
 struct Activity {
+	total_count: Option<u32>,
 	#[serde(default)]
 	games: Vec<Game>,
 }
 
 #[derive(Deserialize)]
 pub struct Game {
+	#[serde(default)]
 	pub appid: u32,
-	#[serde(deserialize_with = "crate::text::steam_text")]
+	#[serde(default, deserialize_with = "crate::text::steam_text")]
 	pub name: String,
 	#[serde(default)]
 	pub playtime_2weeks: u32,
 	pub playtime_forever: Option<u32>,
+}
+
+pub async fn recent_games(id: &str, key: &str) -> Option<Vec<Game>> {
+	let params = [("key", key), ("steamid", id)];
+	let mut activity: Activity = request("IPlayerService/GetRecentlyPlayedGames/v1", &params, 600)
+		.await
+		.ok()?;
+	activity
+		.games
+		.sort_by_key(|game| std::cmp::Reverse(game.playtime_2weeks));
+	let mut seen = HashSet::new();
+	activity
+		.games
+		.retain(|g| g.playtime_2weeks > 0 && g.appid != 0 && !g.name.trim().is_empty() && seen.insert(g.appid));
+	// An empty object can mean that the user's game details are private.
+	(!activity.games.is_empty() || activity.total_count == Some(0)).then_some(activity.games)
 }
 
 #[derive(Deserialize)]
@@ -72,14 +112,28 @@ async fn bio(id: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct Library {
-	game_count: u32,
-	games: Option<Vec<OwnedGame>>,
+pub struct Library {
+	pub game_count: u32,
+	pub games: Option<Vec<Game>>,
 }
 
-#[derive(Deserialize)]
-struct OwnedGame {
-	playtime_forever: Option<u32>,
+impl Library {
+	// Avoid presenting a partial total when playtime is hidden.
+	pub fn minutes(&self) -> Option<u64> {
+		let games = self
+			.games
+			.as_ref()
+			.filter(|list| list.len() == self.game_count as usize)?;
+		games.iter().map(|game| game.playtime_forever.map(u64::from)).sum()
+	}
+}
+
+pub async fn library(id: &str, key: &str, include_names: bool) -> Option<Library> {
+	let mut params = vec![("key", key), ("steamid", id), ("include_played_free_games", "1")];
+	if include_names {
+		params.push(("include_appinfo", "1"));
+	}
+	request("IPlayerService/GetOwnedGames/v1", &params, 1800).await.ok()
 }
 
 #[derive(Deserialize)]
@@ -89,8 +143,19 @@ struct FriendsResponse {
 
 #[derive(Deserialize)]
 struct Friends {
-	// Discard individual IDs and friendship dates.
-	friends: Vec<serde::de::IgnoredAny>,
+	friends: Vec<Friend>,
+}
+
+// Never retain individual Steam IDs.
+#[derive(Deserialize)]
+pub struct Friend {
+	pub friend_since: Option<u32>,
+}
+
+pub async fn friends(id: &str, key: &str) -> Option<Vec<Friend>> {
+	let params = [("key", key), ("steamid", id), ("relationship", "friend")];
+	let data: FriendsResponse = steam::api("ISteamUser/GetFriendList/v1", &params, 1800).await.ok()?;
+	Some(data.friendslist.friends)
 }
 
 #[derive(Default)]
@@ -108,49 +173,36 @@ pub struct Profile {
 }
 
 pub async fn fetch(id: &str, key: &str) -> Result<Profile, String> {
-	let player = steam::player_summary(id, key, 120).await?;
+	let player = steam::player_summary(id, key, VISIBILITY_SECONDS).await?;
 	let mut profile = Profile { player, ..Profile::default() };
 	if profile.player.communityvisibilitystate != Some(3) {
 		return Ok(profile);
 	}
 
 	let params = &[("key", key), ("steamid", id)];
-	let library_params = [("key", key), ("steamid", id), ("include_played_free_games", "1")];
-	let friend_params = [("key", key), ("steamid", id), ("relationship", "friend")];
 	let avatar = profile.player.avatarfull.as_deref().unwrap_or_default();
 
 	// Start the optional requests together. Each result can fail independently.
 	let profile_requests = join4(
-		request::<Badges>("IPlayerService/GetBadges/v1", params, 1800),
-		request::<Activity>("IPlayerService/GetRecentlyPlayedGames/v1", params, 600),
+		badges(id, key),
+		recent_games(id, key),
 		bio(id),
 		request::<Equipped>("IPlayerService/GetProfileItemsEquipped/v1", params, 1800),
 	);
 
-	let library_requests = join3(
-		request::<Library>("IPlayerService/GetOwnedGames/v1", &library_params, 1800),
-		steam::api::<FriendsResponse>("ISteamUser/GetFriendList/v1", &friend_params, 1800),
-		crate::thumbnail::try_get_thumbnail(avatar),
-	);
+	let library_requests =
+		join3(library(id, key, false), friends(id, key), crate::thumbnail::try_get_thumbnail(avatar));
 
 	let (profile_results, library_results) = join(profile_requests, library_requests).await;
 	let (badges, activity, summary, equipped) = profile_results;
 	let (library, friends, thumbnail) = library_results;
 
-	if let Ok(stats) = badges {
+	if let Some(stats) = badges {
 		profile.level = stats.player_level;
 		profile.badges = stats.badges.map(|list| list.len());
 	}
 
-	if let Ok(mut activity) = activity {
-		activity
-			.games
-			.retain(|g| g.playtime_2weeks > 0 && g.appid != 0 && !g.name.trim().is_empty());
-		activity
-			.games
-			.sort_by_key(|game| std::cmp::Reverse(game.playtime_2weeks));
-		profile.games = activity.games;
-	}
+	profile.games = activity.unwrap_or_default();
 
 	if let Ok(items) = equipped {
 		profile.background = items.profile_background.and_then(Artwork::url);
@@ -160,17 +212,13 @@ pub async fn fetch(id: &str, key: &str) -> Result<Profile, String> {
 		}
 	}
 
-	if let Ok(data) = library {
+	if let Some(data) = library {
 		profile.owned = Some(data.game_count);
-
-		// Avoid presenting a partial total when playtime is hidden.
-		if let Some(games) = data.games.filter(|list| list.len() == data.game_count as usize) {
-			profile.library_minutes = games.iter().map(|game| game.playtime_forever.map(u64::from)).sum();
-		}
+		profile.library_minutes = data.minutes();
 	}
 
 	profile.tint = thumbnail.and_then(|image| image.tint).unwrap_or_default();
-	profile.friends = friends.ok().map(|data| data.friendslist.friends.len());
+	profile.friends = friends.map(|list| list.len());
 	profile.bio = summary;
 
 	Ok(profile)
@@ -310,6 +358,6 @@ pub fn duration(minutes: u64) -> String {
 	}
 }
 
-fn count_label(count: u64, noun: &str) -> String {
+pub fn count_label(count: u64, noun: &str) -> String {
 	format!("{} {noun}{}", group_digits(count), if count == 1 { "" } else { "s" })
 }

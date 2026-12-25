@@ -69,6 +69,34 @@ pub fn optional_steam_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result
 	Option::<String>::deserialize(input).map(|value| value.map(decode_entities))
 }
 
+/// Extract visible text from a Steam HTML fragment without copying links or markup.
+pub fn html_text(root: scraper::ElementRef<'_>) -> String {
+	let mut words = Vec::new();
+	for node in root.descendants() {
+		let Some(text) = node.value().as_text() else { continue };
+		if node.ancestors().filter_map(scraper::ElementRef::wrap).any(|el| {
+			matches!(el.value().name(), "script" | "style" | "textarea" | "template" | "noscript")
+				|| el.attr("hidden").is_some()
+				|| el.attr("aria-hidden") == Some("true")
+				|| el.attr("style").is_some_and(|style| {
+					style
+						.split(';')
+						.filter_map(|rule| rule.split_once(':'))
+						.any(|(prop, value)| {
+							let value = value.split('!').next().unwrap_or_default().trim();
+							(prop.trim().eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
+								|| (prop.trim().eq_ignore_ascii_case("visibility")
+									&& value.eq_ignore_ascii_case("hidden"))
+						})
+				})
+		}) {
+			continue;
+		}
+		words.extend(text.split_whitespace());
+	}
+	words.join(" ")
+}
+
 pub fn escape_html(text: &str) -> String {
 	text.replace('&', "&amp;")
 		.replace('<', "&lt;")
@@ -188,14 +216,15 @@ pub fn masked_link(text: &str, url: &str) -> String {
 
 regexes! {
 	EMBEDDED_MEDIA = r"(?i)\[img\b[^\]]*\](?s:.)*?\[/img\]|\[previewyoutube\b[^\]]*\](?s:.)*?\[/previewyoutube\]";
-	ANY_TAG = r"\[[^\]]*\]";
+	ANY_TAG = r"\\\[|\[[^\]]*\]";
 	WHITESPACE = r"\s+";
 }
 
 /// Strips all of the bbcode from a description
 pub fn to_plain_text(description: &str) -> String {
 	let text = EMBEDDED_MEDIA.replace_all(description, "");
-	let text = ANY_TAG.replace_all(&text, "");
+	// Valve escapes bracketed headings in patch notes with a backslash.
+	let text = ANY_TAG.replace_all(&text, |m: &Captures| if &m[0] == r"\[" { "[" } else { "" });
 
 	WHITESPACE.replace_all(&text, " ").trim().to_owned()
 }
@@ -325,5 +354,6 @@ mod tests {
 			"[**x**](https://a.b)"
 		);
 		assert_eq!(to_plain_text("[IMG]x[/IMG][b]a[/b]\n\n b"), "a b");
+		assert_eq!(to_plain_text(r"Release \[ MAPS ] [b]Update[/b] ［test］"), "Release [ MAPS ] Update ［test］");
 	}
 }

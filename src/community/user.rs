@@ -1,5 +1,6 @@
-//! Public creator pages and game reviews.
-use super::{Details, Preview, Submission, app};
+//! Public profile sections and game reviews.
+mod reviews;
+use super::{App, Details, Preview, app, files::populate_files};
 use crate::{
 	emojis, profile,
 	routes::UserPage,
@@ -7,19 +8,29 @@ use crate::{
 	text::{group_digits, to_plain_text, truncate},
 };
 use futures_util::future::join;
+pub use reviews::ReviewLink;
 use serde::Deserialize;
 use serde_json::json;
 
 pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str) -> Option<Preview> {
-	let player = steam::get_player(id, key).await.ok()?;
+	let player = steam::player_summary(id, key, profile::VISIBILITY_SECONDS).await.ok()?;
 
 	let section = match page {
-		UserPage::Overview(section) | UserPage::Files { section, .. } => section,
+		UserPage::Reviews { .. } => "Reviews",
+		UserPage::Friends => "Friends",
+		UserPage::Games | UserPage::RecentGames => "Games",
+		UserPage::Achievements(_) => "Achievements",
+		UserPage::Inventory { .. } => "Inventory",
+		UserPage::Badges | UserPage::Badge { .. } | UserPage::GameCards { .. } => "Badges",
+		UserPage::Files { section, .. } => section.label(),
 		UserPage::Review(appid) => return review(id, player, appid, key).await,
 	};
 
 	let title = match page {
 		UserPage::Files { .. } => format!("{}’s {section}", player.personaname),
+		UserPage::RecentGames => format!("{} :: Recent Games", player.personaname),
+		UserPage::Badge { .. } => format!("{} :: Badge", player.personaname),
+		UserPage::GameCards { .. } => format!("{} :: Game Cards", player.personaname),
 		_ => format!("{} :: {section}", player.personaname),
 	};
 	let mut preview = Preview::new(section, &title, "", player.avatarfull);
@@ -30,132 +41,69 @@ pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str) -> Option<Pre
 	}
 
 	match page {
-		UserPage::Files { appid, file_type, page, .. } if player.communityvisibilitystate == Some(3) => {
-			populate_files(&mut preview, id, appid, file_type, page, key).await;
-		}
-		UserPage::Overview("Reviews") => {
-			// Steam's public review feed is scoped to a game, not to a user.
+		UserPage::Reviews { page } => {
 			preview.description = "Browse reviews on Steam".to_owned();
 			preview.description_icon = Some(emojis::LINK);
+			if player.communityvisibilitystate == Some(3) {
+				reviews::populate(&mut preview, id, &player.profileurl, page, key).await;
+			}
 		}
-		_ => {}
+		_ if player.communityvisibilitystate != Some(3) => {}
+		UserPage::Files { appid, section, page } => {
+			populate_files(&mut preview, id, appid, section, page, key).await;
+		}
+		UserPage::Inventory { appid, contextid } => {
+			super::inventory::populate(&mut preview, id, appid, contextid).await
+		}
+		UserPage::Games => {
+			if let Some(library) = profile::library(id, key, true).await {
+				populate_games(&mut preview, library);
+			}
+		}
+		UserPage::RecentGames => {
+			if let Some(games) = profile::recent_games(id, key).await {
+				if games.is_empty() {
+					preview.description = "No games played in the last two weeks".to_owned();
+				} else {
+					let count = profile::count_label(games.len() as u64, "game");
+					let duration = profile::recent_time(&games);
+					preview.description = format!("{count} • {duration} in the last two weeks");
+					preview.details = Details::RecentGames(games);
+				}
+			}
+		}
+		UserPage::Badges | UserPage::Badge { .. } | UserPage::GameCards { .. } => {
+			super::badges::populate(&mut preview, id, page, key).await;
+		}
+		UserPage::Friends => super::friends::populate(&mut preview, id, key).await,
+		UserPage::Achievements(appid) => super::achievements::player(&mut preview, id, appid, key).await,
+		UserPage::Review(_) => {}
 	}
 
 	Some(preview)
 }
 
-#[derive(Deserialize)]
-struct Files {
-	total: u64,
-	#[serde(default)]
-	publishedfiledetails: Vec<PublicFile>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct PublicFile {
-	result: u32,
-	creator: String,
-	visibility: Option<u32>,
-	banned: bool,
-	publishedfileid: String,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	title: String,
-	consumer_appid: u32,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	app_name: String,
-	preview_url: String,
-	subscriptions: Option<u64>,
-	favorited: Option<u64>,
-	views: Option<u64>,
-	time_updated: Option<u64>,
-}
-
-impl PublicFile {
-	fn visible_to_everyone(&self, author: &str, appid: u32) -> bool {
-		self.result == 1
-			&& self.creator == author
-			&& self.visibility == Some(0)
-			&& !self.banned
-			&& (appid == 0 || self.consumer_appid == appid)
+fn populate_games(preview: &mut Preview, library: profile::Library) {
+	preview.description = profile::count_label(u64::from(library.game_count), "game");
+	let minutes = library.minutes();
+	if let Some(total) = minutes.filter(|_| library.game_count > 0) {
+		preview.description += &format!(" • {} played", profile::duration(total));
 	}
-}
 
-async fn populate_files(preview: &mut Preview, id: &str, appid: u32, file_type: u8, page: u32, key: &str) {
-	let query = json!({
-		"steamid": id, "appid": appid, "filetype": file_type,
-		"page": page, "numperpage": 3, "type": "myfiles", "sortmethod": "lastupdated",
-		"return_vote_data": false, "return_kv_tags": false,
-	});
-
-	let result = steam::unified::<Files>("IPublishedFileService/GetUserFiles/v1", query, key).await;
-	let Ok(files) = result else {
+	let mut games = library.games.unwrap_or_default();
+	games.retain(|game| game.appid > 0 && !game.name.trim().is_empty());
+	if games.is_empty() {
 		return;
-	};
-
-	let mut submissions = Vec::new();
-	let mut scope = None;
-	let mut all_public = files.total == 0 || !files.publishedfiledetails.is_empty();
-
-	for file in files.publishedfiledetails.into_iter().take(3) {
-		if !file.visible_to_everyone(id, appid) {
-			all_public = false;
-			continue;
-		}
-
-		if appid != 0 && !file.app_name.is_empty() {
-			scope = Some(file.app_name.clone());
-		}
-
-		let Ok(item_id) = file.publishedfileid.parse::<u64>() else {
-			continue;
-		};
-
-		if item_id == 0 || file.title.trim().is_empty() {
-			continue;
-		}
-
-		let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}");
-		let image = worker::Url::parse(&file.preview_url)
-			.ok()
-			.filter(|url| {
-				url.scheme() == "https"
-					&& url.host_str().is_some_and(|host| {
-						host.ends_with(".steamusercontent.com") || host.ends_with(".steamstatic.com")
-					})
-			})
-			.map(|url| url.to_string());
-
-		let show_game = appid == 0 && !file.app_name.is_empty();
-		let workshop = preview.section == "Workshop";
-
-		submissions.push(Submission {
-			title: truncate(file.title.trim(), 72),
-			url,
-			image,
-			game: show_game.then(|| truncate(&file.app_name, 36)),
-			subscribers: file.subscriptions.filter(|_| workshop),
-			views: file.views,
-			favorites: file.favorited,
-			updated: file.time_updated.filter(|time| *time > 0),
-		});
 	}
 
-	if let Some(game) = scope {
-		preview.title = truncate(&format!("{} for {game}", preview.title), 200);
+	let most_played = minutes.is_some() && games.iter().any(|g| g.playtime_forever.is_some_and(|m| m > 0));
+	if most_played {
+		games.retain(|game| game.playtime_forever != Some(0));
+		games.sort_by_key(|game| std::cmp::Reverse(game.playtime_forever));
+	} else {
+		games.sort_by(|a, b| a.name.cmp(&b.name));
 	}
-
-	// Omit the total if Steam included anything outside the public listing.
-	if all_public {
-		let noun = if files.total == 1 { "item" } else { "items" };
-		preview.description = format!("{} public {noun}", group_digits(files.total));
-	} else if !submissions.is_empty() {
-		preview.description = "Recent public items".to_owned();
-	}
-
-	if !submissions.is_empty() {
-		preview.details = Details::Submissions(submissions);
-	}
+	preview.details = Details::Library { games, most_played };
 }
 
 #[derive(Deserialize)]
@@ -171,6 +119,13 @@ struct Summary {
 	total_positive: u64,
 	#[serde(deserialize_with = "crate::text::steam_text")]
 	review_score_desc: String,
+}
+
+impl Summary {
+	fn percent_positive(&self) -> Option<f64> {
+		(self.total_reviews > 0 && self.total_positive <= self.total_reviews)
+			.then(|| (100.0 * self.total_positive as f64 / self.total_reviews as f64).round())
+	}
 }
 
 #[derive(Deserialize)]
@@ -191,10 +146,10 @@ struct Author {
 
 // A single cacheable page per game. GetAppReviews does not support an author filter.
 // https://partner.steamgames.com/doc/webapi/IUserReviewsService
-async fn reviews(appid: &str, key: &str) -> Option<Reviews> {
+async fn review_page(appid: &str, key: &str, num_per_page: u32) -> Option<Reviews> {
 	let input = json!({
 		"appid": appid.parse::<u32>().ok()?,
-		"languages": ["all"], "filter": 1, "purchase_type": 1, "num_per_page": 100,
+		"languages": ["all"], "filter": 1, "purchase_type": 1, "num_per_page": num_per_page,
 	});
 
 	steam::unified("IUserReviewsService/GetAppReviews/v1", input, key)
@@ -202,9 +157,22 @@ async fn reviews(appid: &str, key: &str) -> Option<Reviews> {
 		.ok()
 }
 
+pub(super) async fn hub_rating(appid: &str, key: &str) -> Option<String> {
+	let summary = review_page(appid, key, 1).await?.query_summary?;
+	let percent = summary.percent_positive()?;
+	let count = profile::count_label(summary.total_reviews, "review");
+	Some(format!("{} • {percent:.0}% positive across {count}", truncate(&summary.review_score_desc, 80)))
+}
+
 pub(super) async fn app_reviews(appid: &str, key: &str) -> Option<Preview> {
-	let (game, page) = join(app(appid), reviews(appid, key)).await;
-	let game = game?;
+	let (game, page) = join(app(appid), review_page(appid, key, 100)).await;
+	let game = game.or_else(|| {
+		page.as_ref()?
+			.query_summary
+			.as_ref()?
+			.percent_positive()
+			.map(|_| App::unnamed(appid))
+	})?;
 	let title = format!("{} :: Reviews", game.name);
 	let mut preview = Preview::new("Reviews", &title, &game.short_description, game.header_image);
 
@@ -212,15 +180,19 @@ pub(super) async fn app_reviews(appid: &str, key: &str) -> Option<Preview> {
 		return Some(preview);
 	};
 
-	let summary = page.query_summary;
-	if let Some(summary) = summary.filter(|s| s.total_reviews > 0) {
+	if let Some(summary) = page.query_summary {
+		if summary.total_reviews == 0 && summary.total_positive == 0 && page.reviews.is_empty() {
+			preview.description = "No reviews yet".to_owned();
+			return Some(preview);
+		}
+		let Some(percent) = summary.percent_positive() else { return Some(preview) };
 		let total = summary.total_reviews;
-		let percent = (100.0 * summary.total_positive as f64 / total as f64).round();
-		let count = group_digits(total);
-		preview.description = format!("{} • {percent}% positive • {count} reviews", summary.review_score_desc);
+		let count = profile::count_label(total, "review");
+		let rating = truncate(&summary.review_score_desc, 80);
+		preview.description = format!("{rating} • {percent}% positive • {count}");
 		preview.details = Details::Reviews {
-			game: game.name,
-			rating: summary.review_score_desc,
+			game: truncate(&game.name, 160),
+			rating,
 			total,
 			percent,
 			recent: page.reviews.len(),
@@ -231,18 +203,21 @@ pub(super) async fn app_reviews(appid: &str, key: &str) -> Option<Preview> {
 	Some(preview)
 }
 
+fn verdict(voted_up: bool) -> &'static str {
+	if voted_up { "Recommended" } else { "Not recommended" }
+}
+
 async fn review(id: &str, player: steam::Player, appid: &str, key: &str) -> Option<Preview> {
 	let matching_review = async {
 		if player.communityvisibilitystate != Some(3) {
 			return None;
 		}
 
-		let page = reviews(appid, key).await?;
-		page.reviews.into_iter().find(|r| r.author.steamid == id)
+		reviews::single(id, &player.profileurl, appid, key).await
 	};
 
 	let (game, matching) = join(app(appid), matching_review).await;
-	let game = game?;
+	let game = game.or_else(|| matching.as_ref().map(|_| App::unnamed(appid)))?;
 	let title = format!("{} :: Review for {}", player.personaname, game.name);
 
 	let Some(review) = matching else {
@@ -250,11 +225,7 @@ async fn review(id: &str, player: steam::Player, appid: &str, key: &str) -> Opti
 		return Some(fallback.with_icon(emojis::LINK));
 	};
 
-	let verdict = if review.voted_up {
-		"Recommended"
-	} else {
-		"Not recommended"
-	};
+	let verdict = verdict(review.voted_up);
 	let mut stats = Vec::new();
 
 	if let Some(minutes) = review.author.playtime_at_review {

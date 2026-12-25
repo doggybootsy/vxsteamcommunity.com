@@ -1,24 +1,49 @@
 //! Previews from Steam's public Store, Community and Web APIs.
+pub(crate) mod achievements;
+pub(crate) mod announcement;
+pub(crate) mod badges;
+mod changelog;
+pub(crate) mod discussions;
+mod files;
+pub(crate) mod friends;
+mod html;
+mod hub;
+pub(crate) mod inventory;
+pub(crate) mod listing;
+pub(crate) mod market;
 mod user;
 
 use crate::{
-	emojis::{self, Icon},
+	emojis::Icon,
 	http,
 	routes::Target,
 	steam,
-	text::{group_digits, to_plain_text, truncate},
+	text::{group_digits, html_text, truncate},
 };
-use futures_util::future::join;
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::collections::HashMap;
-use worker::Url;
 
 const CACHE_SECONDS: u32 = 300;
 
 pub enum Details {
 	Standard,
+	Announcement(announcement::Post),
+	Announcements(Vec<announcement::Entry>),
+	Group { headline: String, summary: String, stats: Vec<String> },
+	Badges(Vec<badges::Badge>),
+	Changelog(Vec<changelog::Change>),
+	Friends(friends::Summary),
+	Listing(listing::Stats),
+	Discussion(discussions::Post),
+	Discussions(Vec<discussions::Thread>),
+	ReviewList(Vec<user::ReviewLink>),
+	Achievements(Vec<achievements::Achievement>),
+	GameHub { byline: String, players: Option<u64>, achievements: Option<u64>, rating: Option<String> },
+	Inventory(Vec<inventory::Item>),
+	Library { games: Vec<crate::profile::Game>, most_played: bool },
+	RecentGames(Vec<crate::profile::Game>),
+	Market(Vec<market::Listing>),
 	Submissions(Vec<Submission>),
 	Reviews { game: String, rating: String, total: u64, percent: f64, recent: usize, recent_positive: usize },
 	Review { verdict: &'static str, stats: Vec<String>, text: String },
@@ -64,17 +89,14 @@ impl Preview {
 
 pub async fn fetch(target: Target<'_>, key: &str) -> Option<Preview> {
 	match target {
-		Target::App(id, "Reviews") => user::app_reviews(&id, key).await,
-		Target::App(id, section) => {
-			let game = app(&id).await?;
-			let title = if section == "Game hub" {
-				game.name
-			} else {
-				format!("{} :: {section}", game.name)
-			};
-
-			Some(Preview::new(section, &title, &game.short_description, game.header_image))
-		}
+		Target::GameHub(id) => hub::fetch(id, key).await,
+		Target::AppReviews(id) => user::app_reviews(id, key).await,
+		Target::MarketApp(id) => market::fetch(Some(id), None).await,
+		Target::PopularFiles(query) => files::popular(query, key).await,
+		Target::Changelog { file, page } => changelog::fetch(file, page).await,
+		Target::Achievements(id) => achievements::fetch(id, key).await,
+		Target::AppDiscussions(id, forum) => discussions::fetch(id, forum, key).await,
+		Target::GroupDiscussions { owner, name, forum } => discussions::group_index(owner, name, forum, key).await,
 
 		Target::UserSection { vanity, user, page } => {
 			let id = if vanity {
@@ -86,60 +108,16 @@ pub async fn fetch(target: Target<'_>, key: &str) -> Option<Preview> {
 			user::fetch(&id, page, key).await
 		}
 
-		Target::Group(owner, name) => {
-			let details = group(owner, name).await?.group_details;
-
-			let mut description = details.headline;
-			if let Some(count) = details.member_count {
-				if !description.is_empty() {
-					description.push_str(" • ");
-				}
-
-				description += &format!("{} members", group_digits(count));
-			}
-
-			Some(Preview::new("Group", &details.group_name, &description, details.avatar_full))
-		}
-
+		Target::Group(owner, name) => Some(group(owner, name).await?.group_details.preview()),
 		Target::Discussion { owner, name, forum, topic } => {
-			let group = group(owner, name).await?;
-			discussion(group, forum, topic, key).await
+			discussions::discussion(group(owner, name).await?, forum, topic, key).await
 		}
-		Target::Announcement { owner, name, post } => announcement(owner, name, post, key).await,
-		Target::Listing(id, hash) => listing(id, hash).await,
+		Target::Announcements { owner, name } => announcement::list(owner, name).await,
+		Target::Announcement { owner, name, post } => announcement::fetch(owner, name, post, key).await,
+		Target::Listing(id, hash) => listing::fetch(id, hash).await,
 
-		Target::MarketSearch(appid, query) => {
-			let game = match appid {
-				Some(id) => app(&id).await,
-				None => None,
-			};
-			let title = game.as_ref().map_or_else(
-				|| "Steam Community Market".to_owned(),
-				|g| format!("{} :: Community Market", g.name),
-			);
-
-			let search = query.split_whitespace().collect::<Vec<_>>().join(" ");
-
-			let description = if search.is_empty() {
-				String::new()
-			} else {
-				format!("Search results for {search}")
-			};
-
-			Some(
-				Preview::new("Market search", &title, &description, game.and_then(|g| g.header_image))
-					.with_icon(emojis::SEARCH),
-			)
-		}
-
-		// Landing pages have no specific resource to look up.
-		Target::Workshop => Some(
-			Preview::new("Workshop", "Steam Workshop", "Browse community creations", None).with_icon(emojis::LINK),
-		),
-		Target::Market => Some(
-			Preview::new("Community Market", "Steam Community Market", "Browse market listings", None)
-				.with_icon(emojis::LINK),
-		),
+		Target::MarketSearch(appid, query) => market::fetch(appid.as_deref(), Some(&query)).await,
+		Target::Market => market::fetch(None, None).await,
 	}
 }
 
@@ -158,7 +136,7 @@ struct AppResponse {
 	data: Option<App>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct App {
 	#[serde(deserialize_with = "crate::text::steam_text")]
 	name: String,
@@ -166,10 +144,25 @@ struct App {
 	#[serde(deserialize_with = "crate::text::steam_text")]
 	short_description: String,
 	header_image: Option<String>,
+	#[serde(default)]
+	developers: Vec<String>,
+	release_date: Option<hub::Release>,
+	achievements: Option<hub::Achievements>,
+}
+
+// Use an ID label only when an independent Steam response confirms content for this game.
+impl App {
+	fn unnamed(id: &str) -> Self {
+		Self { name: format!("App {id}"), ..Self::default() }
+	}
 }
 
 async fn app(id: &str) -> Option<App> {
-	let url = format!("https://store.steampowered.com/api/appdetails?appids={id}&filters=basic&l=english");
+	app_details(id, "basic").await
+}
+
+async fn app_details(id: &str, filters: &str) -> Option<App> {
+	let url = format!("https://store.steampowered.com/api/appdetails?appids={id}&filters={filters}&l=english");
 	let mut apps: HashMap<String, AppResponse> = public_json(&url).await?;
 
 	let result = apps.remove(id)?;
@@ -190,6 +183,8 @@ struct Group {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GroupDetails {
+	#[serde(rename = "groupURL")]
+	group_url: Option<String>,
 	#[serde(deserialize_with = "crate::text::steam_text")]
 	group_name: String,
 	#[serde(default)]
@@ -197,6 +192,38 @@ struct GroupDetails {
 	headline: String,
 	avatar_full: Option<String>,
 	member_count: Option<u64>,
+	members_online: Option<u64>,
+	members_in_game: Option<u64>,
+	members_in_chat: Option<u64>,
+	#[serde(default)]
+	summary: String,
+}
+
+impl GroupDetails {
+	fn preview(self) -> Preview {
+		let mut stats = Vec::new();
+		if let Some(count) = self.member_count {
+			stats.push(crate::profile::count_label(count, "member"));
+		}
+		for (count, label) in
+			[(self.members_online, "online"), (self.members_in_game, "in game"), (self.members_in_chat, "in chat")]
+		{
+			if let Some(count) = count {
+				stats.push(format!("{} {label}", group_digits(count)));
+			}
+		}
+		let headline = truncate(self.headline.trim(), 180);
+		let summary = html_text(scraper::Html::parse_fragment(&self.summary).root_element());
+		let description = std::iter::once(&headline)
+			.chain(&stats)
+			.filter(|s| !s.is_empty())
+			.map(String::as_str)
+			.collect::<Vec<_>>()
+			.join(" • ");
+		let mut preview = Preview::new("Group", &self.group_name, &description, self.avatar_full);
+		preview.details = Details::Group { headline, summary: truncate(&summary, 900), stats };
+		preview
+	}
 }
 
 async fn group(owner: &str, name: &str) -> Option<Group> {
@@ -206,171 +233,9 @@ async fn group(owner: &str, name: &str) -> Option<Group> {
 		.ok()?;
 	let data = http::bytes(response).await.ok()?;
 
-	quick_xml::de::from_reader(&data[..]).ok()
-}
-
-#[derive(Deserialize)]
-struct ForumResponse {
-	forum_details: ForumDetails,
-	topics: Vec<Topic>,
-}
-
-#[derive(Deserialize)]
-struct ForumDetails {
-	is_public_forum: bool,
-}
-
-#[derive(Deserialize)]
-struct Topic {
-	gidforumtopic: String,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	title: String,
-	originalpost_accountid: Option<u32>,
-	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
-	full_text: Option<String>,
-	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
-	textpreview: Option<String>,
-	#[serde(default)]
-	deleted: bool,
-}
-
-async fn discussion(group: Group, forum: &str, topic: &str, key: &str) -> Option<Preview> {
-	let input = json!({
-		"steamid": group.id, "forumtype": "General", "gidfeature": forum,
-		"gidtopics": [topic], "include_preview": true, "include_full_text": true,
-	});
-
-	let result: ForumResponse = steam::unified("IForumsService/GetTopicDetails/v1", input, key)
-		.await
-		.ok()?;
-
-	if !result.forum_details.is_public_forum {
+	let group: Group = quick_xml::de::from_reader(&data[..]).ok()?;
+	if group.group_details.group_name.trim().is_empty() || (owner == "gid" && group.id != name) {
 		return None;
 	}
-
-	let post = result
-		.topics
-		.into_iter()
-		.find(|p| p.gidforumtopic == topic && !p.deleted)?;
-	let body = post.full_text.or(post.textpreview).unwrap_or_default();
-	let mut description = to_plain_text(&body);
-	let mut byline = None;
-
-	if let Some(account) = post.originalpost_accountid.filter(|id| *id != 0) {
-		let player_id = (76561197960265728u64 + u64::from(account)).to_string();
-
-		if let Ok(author) = steam::get_player(&player_id, key).await {
-			description = format!("by {}\n{description}", author.personaname);
-			byline = Some(emojis::GROUP);
-		}
-	}
-
-	let title = format!("{} :: {}", post.title, group.group_details.group_name);
-	let mut preview = Preview::new("Discussion", &title, &description, group.group_details.avatar_full);
-	preview.description_icon = byline;
-	Some(preview)
-}
-
-#[derive(Deserialize)]
-struct EventResponse {
-	success: u32,
-	event: Event,
-}
-
-#[derive(Deserialize)]
-struct Event {
-	announcement_body: Announcement,
-	jsondata: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Announcement {
-	gid: String,
-	clanid: String,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	headline: String,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	body: String,
-}
-
-async fn announcement(owner: &str, name: &str, post: &str, key: &str) -> Option<Preview> {
-	let scope = if owner != "groups" && name.bytes().all(|b| b.is_ascii_digit()) {
-		format!("appid={name}")
-	} else {
-		let kind = if owner == "groups" { 2 } else { 3 };
-		let steam_id = steam::resolve_vanity(name, kind, key).await.ok()?;
-		let id = steam_id.parse::<u64>().ok()?;
-
-		format!("clan_accountid={}", id as u32)
-	};
-
-	let url = format!(
-		"https://store.steampowered.com/events/ajaxgetpartnerevent?announcement_gid={post}&{scope}&lang_list=0"
-	);
-
-	let result: EventResponse = public_json(&url).await?;
-	let announcement = result.event.announcement_body;
-
-	if result.success != 1 || announcement.gid != post {
-		return None;
-	}
-
-	// Event localization data is itself a JSON string. Index zero is English.
-	let image = result.event.jsondata.and_then(|data| {
-		let metadata: serde_json::Value = serde_json::from_str(&data).ok()?;
-		let filename = metadata["localized_capsule_image"][0].as_str()?;
-		Some(format!("https://clan.fastly.steamstatic.com/images/{}/{filename}", announcement.clanid))
-	});
-
-	let text = to_plain_text(&announcement.body.replace("[/p]", " "));
-
-	Some(Preview::new("Announcement", &announcement.headline, &text, image))
-}
-
-#[derive(Deserialize)]
-struct Prices {
-	success: bool,
-	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
-	lowest_price: Option<String>,
-	#[serde(default, deserialize_with = "crate::text::optional_steam_text")]
-	median_price: Option<String>,
-}
-
-async fn listing(appid: &str, hash: &str) -> Option<Preview> {
-	let name = percent_decode_str(hash).decode_utf8().ok()?;
-
-	if name.trim().is_empty() || name.contains(char::is_control) {
-		return None;
-	}
-
-	let mut url = Url::parse("https://steamcommunity.com/market/priceoverview/").ok()?;
-	url.query_pairs_mut()
-		.append_pair("appid", appid)
-		.append_pair("currency", "1")
-		.append_pair("market_hash_name", &name);
-
-	let price_request = public_json::<Prices>(url.as_str());
-	let (prices, game) = join(price_request, app(appid)).await;
-	let prices = prices.filter(|p| p.success)?;
-	let has_price = prices.lowest_price.is_some() || prices.median_price.is_some();
-
-	let mut details = Vec::new();
-	if let Some(game) = game {
-		details.push(game.name);
-	}
-
-	if let Some(price) = prices.lowest_price {
-		details.push(format!("Lowest {price} USD"));
-	}
-
-	if let Some(price) = prices.median_price {
-		details.push(format!("Median {price} USD"));
-	}
-
-	let preview = Preview::new("Market listing", &name, &details.join(" • "), None);
-	Some(if has_price {
-		preview.with_icon(emojis::PRICE)
-	} else {
-		preview
-	})
+	Some(group)
 }

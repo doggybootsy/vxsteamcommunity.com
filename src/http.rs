@@ -9,16 +9,20 @@ use worker::{
 /// Sends a GET request, successful responses stay in Cloudflare's cache for `cache_seconds`.
 /// Errors never contain the url, since Steam's has the api key in it
 pub async fn get(url: &str, headers: Value, cache_seconds: u32) -> Result<Response, String> {
-	let request = create_request(url, &headers, cache_seconds).map_err(|_| "Invalid request")?;
-	let response = Fetch::Request(request.into())
-		.send()
-		.await
-		.map_err(|_| "Request failed")?;
-
+	let response = send(url, headers, cache_seconds).await?;
 	match response.status_code() {
 		200..=299 => Ok(response),
 		status => Err(format!("Request failed with status {status}")),
 	}
+}
+
+/// Return the status when a missing public document must suppress API fallbacks.
+pub(crate) async fn send(url: &str, headers: Value, cache_seconds: u32) -> Result<Response, String> {
+	let request = create_request(url, &headers, cache_seconds).map_err(|_| "Invalid request")?;
+	Fetch::Request(request.into())
+		.send()
+		.await
+		.map_err(|_| "Request failed".to_owned())
 }
 
 /// `worker::CfProperties` sends an empty cache key and a ttl of 0 when those aren't set, so `cf` is built by hand
