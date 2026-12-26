@@ -4,6 +4,7 @@ import {
 	OPEN,
 	fetchWorker,
 	componentPayload,
+	expectHeading,
 	groupResponse,
 	mockCommunity,
 	redPixel,
@@ -49,6 +50,31 @@ it.each([
 	expect(requests.some((r) => r.pathname.endsWith("/GetPlayerSummaries/v2/"))).toBe(false);
 });
 
+it("keeps a long post below its own heading and leaves room for the latest reply", async () => {
+	mockCommunity({ topicFlags: { full_text: "word ".repeat(300) } });
+	const html = await (await fetchWorker("https://example.com/app/730/discussions/0/42/")).text();
+	const payload = componentPayload(html);
+	expectHeading(payload, "Topic", "Discussion in A & B");
+	const { components } = JSON.parse(payload).component;
+	expect(components[1].content).toMatch(/^> word .+…$/);
+	expect(components[1].content.length).toBeLessThanOrEqual(502);
+	expect(components[2].content).toContain("Latest reply");
+});
+
+it("quotes each paragraph of a discussion without leaking embedded media", async () => {
+	mockCommunity({
+		topicFlags: {
+			full_text:
+				"[p]First[/p][p]Second[/p]\n[img]\nhttps://example.com/hidden.png\n[/img]\n**Third**",
+		},
+	});
+	const html = await (await fetchWorker("https://example.com/app/730/discussions/0/42/")).text();
+	const payload = componentPayload(html);
+	const { components } = JSON.parse(payload).component;
+	expect(components[1].content).toBe("> First\n> Second\n> \\*\\*Third\\*\\*");
+	expect(html).not.toContain("hidden.png");
+});
+
 it("keeps the discussion preview if the author or full post is unavailable", async () => {
 	mockCommunity({
 		authorLookup: false,
@@ -65,7 +91,8 @@ it("scopes the discussions and batches author lookups for a game subforum", asyn
 	const payload = componentPayload(await (await fetchWorker("https://example.com/" + path)).text());
 	expect(payload).toContain("Troubleshooting • 1,234 topics");
 	expect(payload).toContain("https://steamcommunity.com/app/730/discussions/17/42/");
-	expect(payload).toContain("by Ven • 1 reply");
+	const post = JSON.parse(payload).component.components[4].components[0].content;
+	expect(post).toContain("-# by Ven\n-# 1 reply\n> New map");
 	expect(payload).toContain("by Ana");
 	const authors = requests.filter((r) => r.pathname.endsWith("/GetPlayerSummaries/v2/"));
 	expect(authors).toHaveLength(1);
@@ -113,7 +140,7 @@ it.each([
 		const requests = mockCommunity({ forumPage });
 		const html = await (await fetchWorker("https://example.com/" + path)).text();
 		const payload = componentPayload(html);
-		expect(payload).toContain(group + " :: Discussions");
+		expectHeading(payload, "Discussions", group);
 		expect(payload).toContain(label + " • 1,234 topics");
 		const base = path.endsWith("discussions/") ? path + "0/" : path;
 		expect(payload).toContain(`[Game news](https://steamcommunity.com/${base}42/)`);
@@ -140,7 +167,7 @@ it("checks forum visibility even when the public listing contains no topic IDs",
 	const details = requests.find((r) => r.pathname.endsWith("/GetTopicDetails/v1/"));
 	expect(JSON.parse(details?.searchParams.get("input_json") ?? "").gidtopics).toEqual([]);
 	expect(requests.some((r) => r.pathname.endsWith("/GetPlayerSummaries/v2/"))).toBe(false);
-	expect(html).toContain("Steam :: Discussions");
+	expect(html).toContain("Discussions for Steam");
 	expect(html).not.toMatch(/1,234 topics|Game news|Tips &/);
 });
 
@@ -180,7 +207,7 @@ it("shows public discussions in forum order using only verified titles and posts
 it("omits discussion details when Steam reports a private forum", async () => {
 	mockCommunity({ forumPage, publicForum: false });
 	const html = await (await fetchWorker("https://example.com/app/730/discussions/")).text();
-	expect(html).toContain("Counter-Strike 2 :: Discussions");
+	expect(html).toContain("Discussions for Counter-Strike 2");
 	expect(html).not.toMatch(/1,234 topics|Game news|Tips &/);
 });
 
@@ -343,7 +370,7 @@ it.each([
 	});
 	const html = await (await fetchWorker("https://example.com/" + path)).text();
 	const payload = componentPayload(html);
-	expect(payload).toContain("Updates & More :: Announcements");
+	expectHeading(payload, "Announcements", "Updates & More");
 	expect(payload).toContain(`[Release & bug fixes](${url}42)`);
 	expect(payload).toContain("18 Dec 2026");
 	expect(payload).toContain("New level");

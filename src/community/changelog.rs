@@ -50,13 +50,14 @@ pub(super) async fn fetch(file: &str, page: u32) -> Option<Preview> {
 	if changes.is_empty() && total != Some(0) {
 		return None;
 	}
-	let mut description = total
-		.map(|n| count_label(n, "update"))
-		.unwrap_or_else(|| "Change notes".to_owned());
+	let mut description = total.map(|n| count_label(n, "update")).unwrap_or_default();
 	if page > 1 {
-		description += &format!(" • Page {page}");
+		if !description.is_empty() {
+			description += " • ";
+		}
+		description += &format!("Page {page}");
 	}
-	let mut preview = Preview::new("Change notes", &format!("{title} :: Change Notes"), &description, None);
+	let mut preview = Preview::new("Change notes", "Change notes", &description, None).with_context(&title);
 	preview.details = Details::Changelog(changes);
 	Some(preview)
 }

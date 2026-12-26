@@ -8,7 +8,7 @@ pub enum Video {
 	YouTube { id: String },
 }
 
-fn youtube_id(id: &str) -> bool {
+pub(crate) fn youtube_id(id: &str) -> bool {
 	id.len() == 11
 		&& id
 			.bytes()
@@ -24,16 +24,22 @@ fn poster_id(url: &str) -> Option<&str> {
 }
 
 fn direct(url: &str) -> Option<Video> {
-	if url.chars().count() > MAX_MEDIA_URL_LENGTH || !http::trusted_image(url) {
+	if url.chars().count() > MAX_MEDIA_URL_LENGTH {
 		return None;
 	}
 	let parsed = Url::parse(url).ok()?;
+	if !http::cdn(&parsed) {
+		return None;
+	}
 	let (_, extension) = parsed.path().rsplit_once('.')?;
-	let mime = match extension.to_ascii_lowercase().as_str() {
-		"mp4" => "video/mp4",
-		"webm" => "video/webm",
-		"mov" => "video/quicktime",
-		_ => return None,
+	let mime = if extension.eq_ignore_ascii_case("mp4") {
+		"video/mp4"
+	} else if extension.eq_ignore_ascii_case("webm") {
+		"video/webm"
+	} else if extension.eq_ignore_ascii_case("mov") {
+		"video/quicktime"
+	} else {
+		return None;
 	};
 	Some(Video::Direct { url: url.to_owned(), mime })
 }
@@ -56,6 +62,10 @@ impl Video {
 
 	pub fn poster(id: &str) -> String {
 		format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+	}
+
+	pub fn large_poster(id: &str) -> String {
+		format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg")
 	}
 
 	pub fn watch(id: &str) -> String {

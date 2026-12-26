@@ -1,5 +1,5 @@
 //! Recent earned badges and Steam level progress.
-use super::{Details, Preview, app};
+use super::{Details, Preview, app, top_rows};
 use crate::{
 	emojis,
 	profile::{self, EarnedBadge},
@@ -7,7 +7,6 @@ use crate::{
 	text::group_digits,
 };
 use futures_util::future::join_all;
-use std::cmp::Reverse;
 
 pub struct Badge {
 	pub name: String,
@@ -83,8 +82,7 @@ pub(super) async fn populate(preview: &mut Preview, id: &str, page: UserPage<'_>
 	if !single {
 		preview.description = badge_stats(&data);
 	}
-	let mut earned = data.badges.unwrap_or_default();
-	earned.retain(|item| {
+	let earned = data.badges.unwrap_or_default().into_iter().filter(|item| {
 		item.badgeid != 0
 			&& item.level != 0
 			&& match page {
@@ -94,16 +92,15 @@ pub(super) async fn populate(preview: &mut Preview, id: &str, page: UserPage<'_>
 				_ => false,
 			}
 	});
-	earned.sort_by_key(|item| Reverse(item.completion_time));
-	if single {
-		if let Some(item) = earned.into_iter().next() {
-			let row = badge(id, item).await;
-			preview.description = if row.foil { "Earned foil badge" } else { "Earned badge" }.to_owned();
-			preview.description_icon = None;
-			preview.details = Details::Badges(vec![row]);
-		}
-	} else if !earned.is_empty() {
-		let rows = join_all(earned.into_iter().take(3).map(|item| badge(id, item))).await;
-		preview.details = Details::Badges(rows);
+	let recent = top_rows(earned, if single { 1 } else { 3 }, |a, b| a.completion_time > b.completion_time);
+	if recent.is_empty() {
+		return;
 	}
+	if single {
+		// The row already shows the foil status and date earned.
+		preview.description.clear();
+		preview.description_icon = None;
+	}
+	let rows = join_all(recent.into_iter().map(|item| badge(id, item))).await;
+	preview.details = Details::Badges(rows);
 }

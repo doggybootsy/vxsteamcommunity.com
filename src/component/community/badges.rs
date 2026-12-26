@@ -1,11 +1,11 @@
-use super::{SEPARATOR, illustrated_text, title_link};
+use super::{push_row, row, title_link};
 use crate::{
 	color::Tint,
 	community::badges::Badge,
 	emojis,
 	text::{group_digits, truncate},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(super) fn rows(parts: &mut Vec<Value>, items: &[Badge], length: usize, extra: Option<Tint>) {
 	if length == 0 {
@@ -14,14 +14,14 @@ pub(super) fn rows(parts: &mut Vec<Value>, items: &[Badge], length: usize, extra
 	for item in items {
 		let link = title_link(&truncate(&item.name, 72), &item.url);
 		let foil = if item.foil { "Foil • " } else { "" };
-		let mut row = format!("**{link}**\n-# {foil}Level {}", group_digits(u64::from(item.level)));
+		let mut stats = format!("{foil}Level {}", group_digits(u64::from(item.level)));
 		if let Some(xp) = item.xp {
-			row += &format!(" • {} XP", group_digits(xp));
+			stats += &format!(" • {} XP", group_digits(xp));
 		}
+		let mut text = row(&link, &stats);
 		if item.updated > 0 && length >= 750 {
-			row += &format!("\n-# {}<t:{}:D>", emojis::CALENDAR.optional(extra), item.updated);
+			text += &format!("\n-# {}Earned <t:{}:D>", emojis::CALENDAR.optional(extra), item.updated);
 		}
-		parts.push(json!({ "type": SEPARATOR }));
-		parts.push(illustrated_text(row, item.image.as_deref().filter(|_| length >= 500)));
+		push_row(parts, text, item.image.as_deref().filter(|_| length >= 500));
 	}
 }

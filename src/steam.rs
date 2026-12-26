@@ -182,6 +182,12 @@ pub(crate) async fn api<T: DeserializeOwned>(
 	params: &[(&str, &str)],
 	cache_seconds: u32,
 ) -> Result<T, Error> {
+	let body = fetch(path, params, cache_seconds).await?;
+	serde_json::from_slice(&body).map_err(|_| Error::Malformed)
+}
+
+// Keep one copy of the request and streaming logic in Wasm for all response types.
+async fn fetch(path: &str, params: &[(&str, &str)], cache_seconds: u32) -> Result<Vec<u8>, Error> {
 	let endpoint = format!("https://api.steampowered.com/{path}/");
 	let mut url = worker::Url::parse(&endpoint).map_err(|_| Error::Malformed)?;
 	// Steam accepts x-webapi-key on all Web API methods. Never put credentials
@@ -201,15 +207,13 @@ pub(crate) async fn api<T: DeserializeOwned>(
 		}
 	}
 
-	let response = http::get(url.as_str(), headers, cache_seconds).await?;
+	let response = http::get_url(url, headers, cache_seconds).await?;
 	// An entire public library can contain thousands of games.
-	let limit = if path == "IPlayerService/GetOwnedGames/v1" {
-		8
+	if path == "IPlayerService/GetOwnedGames/v1" {
+		Ok(http::bytes_limited(response, 8 * 1024 * 1024).await?)
 	} else {
-		2
-	};
-	let body = http::bytes_limited(response, limit * 1024 * 1024).await?;
-	serde_json::from_slice(&body).map_err(|_| Error::Malformed)
+		Ok(http::bytes(response).await?)
+	}
 }
 
 pub async fn get_workshop_item(id: &str, api_key: &str) -> Result<WorkshopItem, Error> {

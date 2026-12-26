@@ -4,8 +4,9 @@ use crate::{
 	emojis, http,
 	steam::{self, Player, request},
 	text::{group_digits, iso_date, truncate},
+	thumbnail,
 };
-use futures_util::future::{join, join3, join4};
+use futures_util::join;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -42,7 +43,7 @@ struct Activity {
 	games: Vec<Game>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Game {
 	#[serde(default)]
 	pub appid: u32,
@@ -173,34 +174,37 @@ pub struct Profile {
 pub async fn fetch(id: &str, key: &str) -> Result<Profile, steam::Error> {
 	let player = steam::get_player(id, key).await?;
 	let mut profile = Profile { player, ..Profile::default() };
-	if profile.player.communityvisibilitystate != Some(3) {
+	if profile.player.restriction().is_some() {
 		return Ok(profile);
 	}
 
 	let params = &[("key", key), ("steamid", id)];
-	let avatar = profile.player.avatarfull.as_deref().unwrap_or_default();
-
-	// Start the optional requests together. Each result can fail independently.
-	let profile_requests = join4(
-		badges(id, key),
+	let (activity, summary, tint, equipped, ..) = join!(
 		recent_games(id, key),
 		bio(id),
+		thumbnail::community_tint(profile.player.avatarfull.as_deref()),
 		request::<Equipped>("IPlayerService/GetProfileItemsEquipped/v1", params, 1800),
+		// Reduce large lists as soon as they arrive so they don't stay in
+		// memory while a slower request is still running.
+		async {
+			if let Some(data) = badges(id, key).await {
+				profile.level = data.player_level;
+				profile.badges = data.badges.map(|list| list.len());
+			}
+		},
+		async {
+			if let Some(data) = library(id, key, false).await {
+				profile.owned = Some(data.game_count);
+				profile.library_minutes = data.minutes();
+			}
+		},
+		async {
+			profile.friends = friends(id, key).await.map(|list| list.len());
+		},
 	);
-
-	let library_requests =
-		join3(library(id, key, false), friends(id, key), crate::thumbnail::try_get_thumbnail(avatar));
-
-	let (profile_results, library_results) = join(profile_requests, library_requests).await;
-	let (badges, activity, summary, equipped) = profile_results;
-	let (library, friends, thumbnail) = library_results;
-
-	if let Some(stats) = badges {
-		profile.level = stats.player_level;
-		profile.badges = stats.badges.map(|list| list.len());
-	}
-
 	profile.games = activity.unwrap_or_default();
+	profile.bio = summary;
+	profile.tint = tint;
 
 	if let Ok(items) = equipped {
 		profile.background = items.profile_background.and_then(Artwork::url);
@@ -209,15 +213,6 @@ pub async fn fetch(id: &str, key: &str) -> Result<Profile, steam::Error> {
 			profile.player.avatarfull = Some(avatar);
 		}
 	}
-
-	if let Some(data) = library {
-		profile.owned = Some(data.game_count);
-		profile.library_minutes = data.minutes();
-	}
-
-	profile.tint = thumbnail.and_then(|image| image.tint).unwrap_or_default();
-	profile.friends = friends.map(|list| list.len());
-	profile.bio = summary;
 
 	Ok(profile)
 }
@@ -251,18 +246,18 @@ impl Profile {
 		Some(name)
 	}
 
-	pub fn stats(&self, badge_prefix: &str, extra: Option<Tint>) -> Vec<String> {
+	pub fn stats(&self, extra: Option<Tint>) -> Vec<String> {
 		let mut details = Vec::new();
 		if let Some(level) = self.level {
 			details.push(format!("{}Level {level}", emojis::TROPHY.optional(extra)));
 		}
 
 		if let Some(count) = self.badges {
-			details.push(format!("{badge_prefix}{}", count_label(count as u64, "badge")));
+			details.push(emojis::MEDAL.optional(extra) + &count_label(count as u64, "badge"));
 		}
 
-		if let Some(count) = self.owned {
-			details.push(emojis::LIBRARY.optional(extra) + &count_label(u64::from(count), "game"));
+		if let Some(count) = self.friends {
+			details.push(emojis::FRIENDS.optional(extra) + &count_label(count as u64, "friend"));
 		}
 
 		details
@@ -270,12 +265,11 @@ impl Profile {
 
 	pub fn library_stats(&self, tint: Option<Tint>) -> Vec<String> {
 		let mut details = Vec::new();
+		if let Some(count) = self.owned {
+			details.push(emojis::LIBRARY.optional(tint) + &count_label(u64::from(count), "game"));
+		}
 		if let Some(minutes) = self.library_minutes {
 			details.push(format!("{}{} played", emojis::ACTIVITY.optional(tint), lifetime(minutes)));
-		}
-
-		if let Some(count) = self.friends {
-			details.push(emojis::FRIENDS.optional(tint) + &count_label(count as u64, "friend"));
 		}
 
 		details
@@ -304,7 +298,7 @@ impl Profile {
 			details.push(format!("Playing {game}"));
 		}
 
-		details.extend(self.stats("", None));
+		details.extend(self.stats(None));
 		details.extend(self.library_stats(None));
 
 		if let Some(created) = self.joined() {
@@ -334,8 +328,8 @@ pub fn recent_time(games: &[Game]) -> String {
 }
 
 pub fn activity_heading(games: &[Game]) -> String {
-	let time = recent_time(games).replace(' ', "");
-	format!("**Recent Activity** – {time} • {}", count_label(games.len() as u64, "game"))
+	let time = recent_time(games);
+	format!("**Recent activity**\n-# Last two weeks • {time} • {}", count_label(games.len() as u64, "game"))
 }
 
 pub fn lifetime(minutes: u64) -> String {

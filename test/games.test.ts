@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { OPEN, fetchWorker, componentPayload, mockCommunity } from "./worker";
+import { OPEN, fetchWorker, componentPayload, expectHeading, mockCommunity } from "./worker";
 
 it("shows game hub metadata, the current player count and the overall rating", async () => {
 	const requests = mockCommunity();
@@ -15,6 +15,17 @@ it("shows game hub metadata, the current player count and the overall rating", a
 	expect(components[2].content).toContain("1 achievement");
 	expect(components[2].content).toContain("Very Positive • 83% positive across 1,000 reviews");
 	expect(components[3].content).toBe("A & B");
+});
+
+it("uses the game image color in JSON mode and preserves Steam query encoding", async () => {
+	const requests = mockCommunity();
+	const page = "http://localhost:5173/app/730/?q=a%20b&tint=amber&format=json&yt%62g=100";
+	const response = await fetchWorker(page);
+	const payload = await response.text();
+	expect(JSON.parse(payload).component.accent_color).toBe(0xff_70_75);
+	expect(payload).toContain("/open/app/730/?q=a%20b");
+	expect(payload).not.toMatch(/tint=|yt%62g=|ytbg=|format=json/);
+	expect(requests.some((request) => request.searchParams.has("tint"))).toBe(false);
 });
 
 it("keeps the hub description when optional game stats are unavailable", async () => {
@@ -75,8 +86,9 @@ it.each(["achievements/730/", "stats/730/achievements/"])(
 		expect(components[2].accessory.media.url).toBe(
 			"https://shared.fastly.steamstatic.com/community_assets/images/apps/730/abc.jpg",
 		);
-		expect(components[2].components[0].content).toContain("**Last stand** • 1.2% of players");
-		expect(components[2].components[0].content).toContain("Defend & win");
+		expect(components[2].components[0].content).toBe(
+			"**Last stand**\n-# 1.2% of players\nDefend & win",
+		);
 		expect(components[4].content).toContain("Sharpshooter");
 		expect(components[6].content).toContain("First win");
 		expect(html).not.toMatch(/Secret|Retired|tracker\.jpg|Unknown|\*\*Common/);
@@ -97,7 +109,7 @@ it("shows achievement names without inventing unlock rates", async () => {
 it("keeps game information when Steam has no achievement data", async () => {
 	mockCommunity();
 	const html = await (await fetchWorker("https://example.com/achievements/730")).text();
-	expect(html).toContain("Counter-Strike 2 :: Achievements");
+	expect(html).toContain("Achievements for Counter-Strike 2");
 	expect(html).toContain("A &amp; B");
 });
 
@@ -111,7 +123,7 @@ it("uses global achievements when only the store is unavailable", async () => {
 	const payload = componentPayload(
 		await (await fetchWorker("https://example.com/achievements/730/")).text(),
 	);
-	expect(payload).toContain("App 730 :: Achievements");
+	expectHeading(payload, "Achievements", "App 730");
 	expect(payload).toContain("First steps");
 });
 
@@ -148,8 +160,11 @@ it.each(["profiles/765", "id/Vendicated"])(
 		expect(request?.searchParams.get("appid")).toBe("730");
 		expect(request?.searchParams.get("l")).toBe("english");
 		const payload = componentPayload(html);
-		expect(payload).toContain("Ven :: Achievements for Counter-Strike 2");
-		expect(payload).toContain("3 of 4 achievements unlocked");
+		expectHeading(
+			payload,
+			"Ven’s Achievements for Counter-Strike 2",
+			"3 of 4 achievements unlocked",
+		);
 		expect(payload).toContain("42.5% of players");
 		expect(payload).toContain("/730/second.png");
 		expect(payload.indexOf("Still going")).toBeLessThan(payload.indexOf("First steps"));

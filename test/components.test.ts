@@ -1,5 +1,14 @@
 import { expect, it, vi } from "vite-plus/test";
-import { OPEN, componentPayload, fetchWorker, mockCommunity, redPixel } from "./worker";
+import {
+	OPEN,
+	componentPayload,
+	fetchWorker,
+	mockCommunity,
+	mockProfile,
+	preview,
+	profile,
+	redPixel,
+} from "./worker";
 
 const path = "sharedfiles/filedetails/?id=3675139385";
 const url = "https://example.com/" + path;
@@ -8,7 +17,7 @@ const primary =
 const second = "https://images.steamusercontent.com/ugc/123/other/";
 const resize = "?imw=256&imh=256&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=true";
 
-function mockFile(fields: object, image = redPixel, store?: (request: Request) => Response) {
+function mockFile(fields: object, image = redPixel) {
 	const images: Array<string> = [];
 	vi.stubGlobal("fetch", async (request: Request) => {
 		const target = new URL(request.url);
@@ -31,14 +40,73 @@ function mockFile(fields: object, image = redPixel, store?: (request: Request) =
 			};
 			return Response.json({ response: { players: [{ steamid: "765", ...player }] } });
 		}
-		if (target.pathname === "/IStoreBrowseService/GetItems/v1/" && store) {
-			return store(request);
-		}
 		images.push(request.url);
 		return image();
 	});
 	return images;
 }
+
+async function expectInlinePayload(page: string, debug: string) {
+	const payload = componentPayload(await (await fetchWorker(page)).text());
+	const response = await fetchWorker(debug);
+	expect(response.status).toBe(200);
+	expect(response.headers.get("content-type")).toMatch(/^application\/json/);
+	expect(response.headers.get("cache-control")).toBe("no-store");
+	expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+	expect(await response.text()).toBe(payload);
+	expect(payload).not.toContain("format=json");
+	return payload;
+}
+
+it("returns the exact escaped Workshop payload and keeps the original button query", async () => {
+	mockFile({ file_type: 3, title: "Night sky <3", file_description: "</script>" });
+	const page = url + "&tag=a%20b&tag=c%2Fd";
+	const payload = await expectInlinePayload(
+		page,
+		url + "&format=json&tag=a%20b&tag=c%2Fd&format=json",
+	);
+	expect(payload).toContain(String.raw`Night sky \u003c3`);
+	expect(payload).toContain(OPEN + path + "&tag=a%20b&tag=c%2Fd");
+});
+
+it("returns the same public data for private profiles without extra requests", async () => {
+	const calls = mockProfile({
+		personaname: "Ven",
+		profileurl: profile,
+		communityvisibilitystate: 1,
+		gameextrainfo: "Hidden game",
+	});
+	const payload = await expectInlinePayload(preview, preview + "?format=json");
+	expect(payload).toContain("Private profile");
+	expect(payload).not.toContain("Hidden game");
+	expect(calls).toHaveLength(4);
+});
+
+it("keeps Market search filters when inspecting a community preview", async () => {
+	const calls = mockCommunity();
+	const page = "https://example.com/market/search?q=Redline&appid=730";
+	await expectInlinePayload(page, page + "&format=json");
+	expect(calls.every((request) => !request.searchParams.has("format"))).toBe(true);
+});
+
+it.each([{ visibility: 1 }, { result: 9 }])(
+	"conceals unavailable file data in JSON mode (%o)",
+	async (details) => {
+		mockFile({ ...details, title: "Private upload" });
+		const response = await fetchWorker(url + "&format=json");
+		expect(response.status).toBe(404);
+		expect(response.headers.has("location")).toBe(false);
+		expect(await response.json()).toEqual({ message: "Preview unavailable" });
+	},
+);
+
+it("keeps upstream failures out of debugging responses", async () => {
+	vi.stubGlobal("fetch", async () => new Response("upstream details", { status: 500 }));
+	const response = await fetchWorker(url + "&format=json");
+	expect(response.status).toBe(502);
+	expect(response.headers.get("cache-control")).toBe("no-store");
+	expect(await response.json()).toEqual({ message: "Preview unavailable" });
+});
 
 type Component = {
 	type: number;
@@ -51,6 +119,25 @@ function count(node: Component): number {
 	return 1 + children + (node.accessory ? count(node.accessory) : 0);
 }
 
+it("uses singular Workshop counts and skips blank tags", async () => {
+	mockFile({
+		subscriptions: 1,
+		favorited: 1,
+		tags: [{ tag: " " }, { tag: " Puzzle " }],
+	});
+	const { components } = JSON.parse(
+		componentPayload(await (await fetchWorker(url)).text()),
+	).component;
+	const header = components[0].components;
+	expect(header[0].content).toContain("Workshop item by [Nova]");
+	expect(header[1].content).toMatch(/1 subscriber • .*1 favorite$/);
+	const footer: string = components[2].content;
+	const [tags, dates] = footer.split("\n");
+	expect(tags).toMatch(/Puzzle$/);
+	expect(tags).not.toContain("•");
+	expect(dates).toContain("Posted");
+});
+
 it.each([3, 5])(
 	"places the full image below the formatted description for file type %i",
 	async (type) => {
@@ -60,6 +147,7 @@ it.each([3, 5])(
 			file_description: "[b]Look up![/b]\n" + "sky ".repeat(100) + "stars",
 			preview_url: primary + resize + "#small",
 			previews: [{ url: second, preview_type: 0 }],
+			views: 1,
 			favorited: 1,
 			time_updated: 1_700_000_000,
 		});
@@ -78,9 +166,11 @@ it.each([3, 5])(
 			{ type: 1 },
 		]);
 		expect(components[0].content).toContain("## [Under the stars]");
-		expect(components[0].content).toContain("by [Nova]");
+		expect(components[0].content).toContain(
+			type === 3 ? "Artwork by [Nova]" : "Screenshot by [Nova]",
+		);
 		expect(components[0].content).toContain("for **Outer Wilds**");
-		expect(components[1].content).toContain(type === 3 ? "Artwork" : "Screenshot");
+		expect(components[1].content).toContain("1 view • ");
 		expect(components[3].content).toBe("**Look up!**\n" + "sky ".repeat(100) + "stars");
 		expect(components[4]).toEqual({ type: 12, items: [{ media: { url: primary } }] });
 		expect(components[6].content).toContain("Posted");
@@ -100,37 +190,19 @@ it.each([3, 5])(
 	},
 );
 
-const icon = "1e6797161669dde07c9aabbd80f13a593da465b4";
 const appid = 1_340_140;
-const storeItem = { id: appid, success: 1, assets: { community_icon: icon } };
+const gameIcon = `https://example.com/@/game-icons/${appid}.png`;
 
 it.each([
 	{ file_type: 3, consumer_appid: appid },
 	{ file_type: 5, consumer_app_id: appid },
+	{ file_type: 3, consumer_appid: 0, consumer_app_id: appid },
 ])(
-	"uses the game's top-right icon and keeps the full image below the description (%#)",
+	"links the game icon without a metadata lookup and keeps the full image below the description (%#)",
 	async (fields) => {
-		const requests: Array<Request> = [];
-		mockFile({ ...fields, file_description: "My artwork" }, redPixel, (request) => {
-			requests.push(request);
-			return Response.json({
-				response: {
-					store_items: [
-						{ ...storeItem, id: 730, assets: { community_icon: "f".repeat(40) } },
-						storeItem,
-					],
-				},
-			});
-		});
+		const calls = mockFile({ ...fields, file_description: "My artwork" });
 		const html = await (await fetchWorker(url)).text();
-		expect(requests).toHaveLength(1);
-		expect(requests[0].headers.has("x-webapi-key")).toBe(false);
-		const target = new URL(requests[0].url);
-		expect(target.hostname).toBe("api.steampowered.com");
-		expect(JSON.parse(target.searchParams.get("input_json") ?? "")).toMatchObject({
-			ids: [{ appid }],
-			data_request: { include_assets: true },
-		});
+		expect(calls).toEqual([primary]);
 		const { components } = JSON.parse(componentPayload(html)).component;
 		expect(components[0]).toMatchObject({
 			type: 9,
@@ -138,12 +210,7 @@ it.each([
 				{ type: 10, content: expect.stringContaining("## [Under the stars]") },
 				{ type: 10 },
 			],
-			accessory: {
-				type: 11,
-				media: {
-					url: `https://example.com/game-icons/${appid}/${icon}.png`,
-				},
-			},
+			accessory: { type: 11, media: { url: gameIcon } },
 		});
 		expect(components[2].content).toBe("My artwork");
 		expect(components[3]).toEqual({ type: 12, items: [{ media: { url: primary } }] });
@@ -152,25 +219,19 @@ it.each([
 	},
 );
 
-it.each([
-	{ ...storeItem, id: 730 },
-	{ ...storeItem, success: 2 },
-	{ ...storeItem, assets: {} },
-	{ ...storeItem, assets: { community_icon: "../" + "a".repeat(37) } },
-	null,
-])("keeps the main artwork when Steam cannot supply a valid game icon (%#)", async (entry) => {
-	mockFile({ file_type: 3, consumer_appid: appid }, redPixel, () =>
-		entry
-			? Response.json({ response: { store_items: [entry] } })
-			: new Response(null, { status: 429 }),
-	);
-	const payload = componentPayload(await (await fetchWorker(url)).text());
-	expect(payload).not.toContain("accessory");
-	expect(JSON.parse(payload).component.components[2]).toEqual({
-		type: 12,
-		items: [{ media: { url: primary } }],
-	});
-});
+it.each([undefined, 0, 4_294_967_296])(
+	"keeps the main artwork without a valid app ID (%#)",
+	async (consumer_appid) => {
+		const calls = mockFile({ file_type: 3, consumer_appid });
+		const payload = componentPayload(await (await fetchWorker(url)).text());
+		expect(calls).toEqual([primary]);
+		expect(payload).not.toContain("accessory");
+		expect(JSON.parse(payload).component.components[2]).toEqual({
+			type: 12,
+			items: [{ media: { url: primary } }],
+		});
+	},
+);
 
 it("uses the first trusted image when artwork lacks a primary preview and tint sampling fails", async () => {
 	const images = mockFile(
@@ -226,6 +287,16 @@ it("preserves the normal gallery and large Twitter card for wide mod previews", 
 	expect(payload).toContain(second + "?imw=1280&imh=720");
 	expect(html).toContain('name="twitter:card" content="summary_large_image"');
 	expect(html).toContain(`property="og:image" content="${primary}"`);
+});
+
+it("skips GIF size requests when only the Discord payload is needed", async () => {
+	const images = mockFile({
+		previews: [{ url: second, filename: "animation.gif", preview_type: 0 }],
+	});
+	const response = await fetchWorker(url + "&format=json");
+	expect(response.status).toBe(200);
+	expect(await response.text()).toContain(second + "?imw=1280&imh=720");
+	expect(images).toEqual([primary]);
 });
 
 it("allows exactly 40 components including the container, thumbnail and all nested buttons", async () => {
@@ -298,34 +369,71 @@ it("falls back to the original Open Graph image when no escaped component payloa
 	expect(html).toContain('property="og:title" content="Night sky &lt;');
 	expect(html).toContain(`property="og:image" content="${primary}"`);
 	expect(html).toContain('name="twitter:card" content="summary_large_image"');
+	const response = await fetchWorker(url + "&format=json");
+	expect(response.status).toBe(422);
+	expect(await response.json()).toEqual({ message: "No component layout fits Discord's limits" });
 	expect(html).toContain("https://steamcommunity.com/" + path);
 });
 
 const youtube = "Cfjy3D2Sd1k";
 const poster = `https://img.youtube.com/vi/${youtube}/0.jpg`;
+const youtubeThumbnail = `https://i.ytimg.com/vi/${youtube}/maxresdefault.jpg`;
 const watch = `https://www.youtube.com/watch?v=${youtube}`;
 const videoUrl = "https://example.com/sharedfiles/filedetails/?id=2976991916";
 
 it.each([
 	{ file_type: 4, youtubevideoid: youtube, preview_url: "" },
 	{ file_type: 14, preview_url: poster },
+	{ file_type: 4, youtubevideoid: youtube, preview_url: primary },
 ])(
-	"shows a single Steam video card with a literal title separator and a YouTube button (%#)",
+	"keeps a consistent tint and watch button if YouTube sends an invalid JPEG (%#)",
 	async (fields) => {
 		const title = "The Perfect Girl | Makise Kurisu - Steins;Gate [Edit/AMV]";
 		const calls = mockFile({ ...fields, title, file_description: "Video description" });
 		const html = await (await fetchWorker(videoUrl)).text();
 		const payload = componentPayload(html);
-		const { components } = JSON.parse(payload).component;
+		const { components, accent_color } = JSON.parse(payload).component;
+		// mockFile returns a red PNG. Only the optional Steam thumbnail accepts it.
+		expect(accent_color).toBe(fields.preview_url === primary ? 0xff_70_75 : 0x66_c0_f4);
+		const hex = Number(accent_color).toString(16).padStart(6, "0");
+		const cover = `https://example.com/@/youtube-cover/${youtube}/${hex}.jpg?v=8-50`;
 		expect(components[0].content).toContain(`## [${title}](`);
 		expect(payload).toContain(watch);
 		expect(payload).not.toMatch(/Share with video|share=discord|paired=1/);
 		expect(payload).toContain("Video description");
-		expect(payload).toContain(`https://i.ytimg.com/vi/${youtube}/hqdefault.jpg`);
+		expect(components).toContainEqual({ type: 12, items: [{ media: { url: cover } }] });
+		expect(html).toContain(`name="theme-color" content="#${hex}"`);
+		expect(html).toContain(`property="og:image" content="${cover}"`);
+		expect(html).toContain('property="og:image:type" content="image/jpeg"');
+		expect(html).not.toContain('property="og:image:width"');
+		expect(html).toContain(`name="twitter:image" content="${cover}"`);
 		expect(html).not.toContain('property="og:video"');
-		expect(calls).toEqual([]);
+		expect(calls).toEqual(
+			fields.preview_url === primary ? [youtubeThumbnail, primary] : [youtubeThumbnail],
+		);
 	},
 );
+
+it("keeps the card and watch button when the YouTube thumbnail times out", async () => {
+	mockFile({ file_type: 4, preview_url: poster });
+	const steam = globalThis.fetch;
+	let aborted = false;
+	vi.stubGlobal("fetch", async (request: Request, init: RequestInit) => {
+		if (request.url !== youtubeThumbnail) {
+			return steam(request, init);
+		}
+		return new Promise<Response>((_, reject) => {
+			init.signal?.addEventListener("abort", () => {
+				aborted = true;
+				reject(new Error("Aborted"));
+			});
+		});
+	});
+	const payload = componentPayload(await (await fetchWorker(videoUrl)).text());
+	expect(aborted).toBe(true);
+	expect(payload).toContain(watch);
+	expect(payload).toContain(`/@/youtube-cover/${youtube}/66c0f4.jpg?v=8-50`);
+});
 
 it.each(["share=discord", "paired=1"])(
 	"keeps the regular video preview for an old %s link",
@@ -342,10 +450,11 @@ it.each(["share=discord", "paired=1"])(
 );
 
 it.each([1, 2, 3])("redirects hidden videos (visibility %i)", async (visibility) => {
-	mockFile({ file_type: 4, preview_url: poster, visibility });
+	const calls = mockFile({ file_type: 4, preview_url: poster, visibility });
 	const response = await fetchWorker(videoUrl);
 	expect(response.status).toBe(302);
 	expect(await response.text()).not.toContain(youtube);
+	expect(calls).toEqual([]);
 });
 
 it.each([
@@ -354,9 +463,10 @@ it.each([
 	["mov", "video/quicktime"],
 ])("places a public %s file directly in the gallery", async (extension, mime) => {
 	const file = "https://video.fastly.steamstatic.com/media/demo." + extension + "?a=1&b=2";
-	const calls = mockFile({ file_type: 4, file_url: file });
+	const calls = mockFile({ file_type: 4, file_url: file, consumer_appid: appid });
 	const html = await (await fetchWorker(videoUrl)).text();
 	const { components } = JSON.parse(componentPayload(html)).component;
+	expect(components[0].accessory.media.url).toBe(gameIcon);
 	expect(components).toContainEqual({ type: 12, items: [{ media: { url: file } }] });
 	expect(html).toContain(`property="og:video:type" content="${mime}"`);
 	expect(html).toContain(`property="og:video" content="${file.replace("&", "&amp;")}"`);
@@ -371,7 +481,7 @@ it("doesn't turn arbitrary URLs, query parameters or invalid IDs into playable v
 		file_url: "https://steamstatic.com.evil.test/tracker.mp4",
 	});
 	const html = await (await fetchWorker(videoUrl + "&youtube=" + youtube)).text();
-	expect(componentPayload(html)).not.toMatch(/ytimg|Share with video|tracker.mp4/);
+	expect(componentPayload(html)).not.toMatch(/ytimg|youtube-cover|Share with video|tracker.mp4/);
 	expect(html).not.toContain('property="og:video"');
 	expect(calls).toEqual([]);
 });

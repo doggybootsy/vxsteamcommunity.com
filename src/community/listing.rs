@@ -181,11 +181,10 @@ pub(super) async fn fetch(appid: &str, hash: &str, detail: Option<&str>) -> Opti
 		title = item.title(&hash, meta.selected);
 		if meta.selected {
 			stats.properties.clone_from(&meta.properties);
-			stats.selection = Some(
-				meta.asking
-					.as_ref()
-					.map_or_else(|| "Selected listing".to_owned(), |price| format!("Asking {price}")),
-			);
+			stats.selection = Some(meta.asking.as_ref().map_or_else(
+				|| "Price unavailable for this listing".to_owned(),
+				|price| format!("Asking {price}"),
+			));
 		}
 		image = market::economy_image(item.icon_url_large.as_deref(), 512)
 			.or_else(|| market::economy_image(item.icon_url.as_deref(), 128));

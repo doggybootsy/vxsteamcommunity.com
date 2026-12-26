@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
-import { OPEN, fetchWorker, componentPayload, mockCommunity } from "./worker";
+import { OPEN, fetchWorker, componentPayload, expectHeading, mockCommunity } from "./worker";
 
 const publishedFile = {
 	result: 1,
@@ -13,12 +13,12 @@ const publishedFile = {
 
 it.each([
 	["workshop/", 0, 0, "Steam Workshop"],
-	["workshop/browse/?appid=730", 730, 0, "Counter-Strike 2 :: Workshop"],
-	["app/730/workshop/", 730, 0, "Counter-Strike 2 :: Workshop"],
-	["app/730/images/", 730, 2, "Counter-Strike 2 :: Artwork"],
-	["app/730/videos/", 730, 3, "Counter-Strike 2 :: Videos"],
-	["app/730/screenshots/", 730, 4, "Counter-Strike 2 :: Screenshots"],
-	["app/730/guides/", 730, 10, "Counter-Strike 2 :: Guides"],
+	["workshop/browse/?appid=730", 730, 0, "Workshop for Counter-Strike 2"],
+	["app/730/workshop/", 730, 0, "Workshop for Counter-Strike 2"],
+	["app/730/images/", 730, 2, "Artwork for Counter-Strike 2"],
+	["app/730/videos/", 730, 3, "Videos for Counter-Strike 2"],
+	["app/730/screenshots/", 730, 4, "Screenshots for Counter-Strike 2"],
+	["app/730/guides/", 730, 10, "Guides for Counter-Strike 2"],
 ])("previews trending public creations on %s", async (path, appid, filetype, title) => {
 	const image = "https://images.steamusercontent.com/ugc/123/preview/";
 	const requests = mockCommunity({
@@ -100,7 +100,7 @@ it("keeps the public Workshop query, collection type, page and tag filters toget
 	});
 	const payload = componentPayload(html);
 	expect(payload).toContain("Search for red & blue • Maps • Page 2");
-	expect(payload).toContain("Counter-Strike 2 :: Collection");
+	expectHeading(payload, "Collection", "Counter-Strike 2");
 	expect(payload).toContain(OPEN + path);
 	expect(payload).not.toContain("tracking");
 });
@@ -113,7 +113,7 @@ it("keeps scoped Workshop items if the game has been removed from the store", as
 		return new Response(null, { status: 429 });
 	});
 	const html = await (await fetchWorker("https://example.com/app/730/workshop/")).text();
-	expect(componentPayload(html)).toContain("Counter-Strike 2 :: Workshop");
+	expectHeading(componentPayload(html), "Workshop", "Counter-Strike 2");
 	expect(componentPayload(html)).toContain("The first map");
 });
 
@@ -174,7 +174,7 @@ it("shows public change notes for the requested file and page", async () => {
 		await fetchWorker("https://example.com/" + path + "?p=2&tracking=demo")
 	).text();
 	const payload = componentPayload(html);
-	expect(payload).toContain("Cool & new :: Change Notes");
+	expectHeading(payload, "Change notes", "Cool & new");
 	expect(payload).toContain("1,234 updates • Page 2");
 	expect(payload).toContain("Alice & Bob");
 	expect(payload).toContain("Update 3 fixed issue");
@@ -224,7 +224,7 @@ it.each([
 	});
 	expect(html).toContain(`<meta property="og:title" content="Ven’s ${section}">`);
 	const payload = componentPayload(html);
-	expect(payload).toContain("1 public item");
+	expectHeading(payload, `Ven’s ${section}`, "1 public item");
 	expect(payload).toContain(
 		"[The first map](https://steamcommunity.com/sharedfiles/filedetails/?id=123)",
 	);

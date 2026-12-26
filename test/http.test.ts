@@ -102,7 +102,7 @@ it.each([1, 2, 0, undefined])(
 			visibility === 1 || visibility === 2 ? "Private profile" : "Profile details unavailable",
 		);
 		expect(html).not.toMatch(
-			/Undisclosed|1700000000|🇳🇿|Member since|Recent Activity|myworkshopfiles/,
+			/Undisclosed|1700000000|🇳🇿|Member since|Recent activity|myworkshopfiles/,
 		);
 	},
 );

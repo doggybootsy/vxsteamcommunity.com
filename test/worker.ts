@@ -97,7 +97,38 @@ export function componentPayload(html: string) {
 		)?.[1] ?? "";
 	expect(payload).not.toBe("");
 	expect(new TextEncoder().encode(payload).length).toBeLessThanOrEqual(3000);
+	expect(headingText(payload)).toMatch(/^## \S/);
 	return payload;
+}
+
+function headingText(payload: string): string {
+	const card: unknown = JSON.parse(payload);
+	if (!card || typeof card !== "object" || !("component" in card)) {
+		throw new Error("Missing embed container");
+	}
+	// A thumbnail adds a Section around the first Text Display.
+	let node = card.component;
+	while (node && typeof node === "object") {
+		if ("content" in node && typeof node.content === "string") {
+			return node.content;
+		}
+		if (!("components" in node) || !Array.isArray(node.components)) {
+			break;
+		}
+		node = node.components[0];
+	}
+	throw new Error("Missing embed heading");
+}
+
+export function expectHeading(payload: string, title: string, context?: string) {
+	const [headline, source] = headingText(payload).split("\n");
+	expect(headline).toBe("## " + title);
+	if (context === undefined) {
+		expect(source).toBeUndefined();
+		return;
+	}
+	expect(source).toMatch(/^-# /);
+	expect(source).toContain(context);
 }
 
 export const groupResponse = `<?xml version="1.0"?><memberList>
@@ -111,6 +142,7 @@ export function mockCommunity({
 	visibility = 3,
 	files = [] as Array<object>,
 	reviewers = [] as Array<object>,
+	reviewRating = "Very Positive",
 	showcases = [] as Array<object>,
 	reviewHtml = "",
 	reviewStatus = 503,
@@ -226,7 +258,7 @@ export function mockCommunity({
 						query_summary: {
 							total_reviews: 1000,
 							total_positive: 825,
-							review_score_desc: "Very Positive",
+							review_score_desc: reviewRating,
 						},
 						reviews: reviewers,
 					},

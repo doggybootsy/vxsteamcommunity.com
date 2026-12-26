@@ -1,5 +1,5 @@
 use regex::{Captures, Regex};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 /// Declares lazily compiled regexes
 macro_rules! regexes {
@@ -16,19 +16,26 @@ pub fn utf16_len(text: &str) -> usize {
 
 /// Shortens text to at most `max` UTF-16 units, on a line or word boundary when there is one in the second half
 pub fn truncate(text: &str, max: usize) -> String {
-	if utf16_len(text) <= max {
+	if max == 0 {
+		return String::new();
+	}
+	// A UTF-8 byte count is an upper bound. For long descriptions stop
+	// as soon as we know the ellipsis will be needed.
+	if text.len() <= max {
+		return text.to_owned();
+	}
+	let mut units = 0;
+	let Some((index, last)) = text.char_indices().find(|(_, ch)| {
+		units += ch.len_utf16();
+		units >= max
+	}) else {
+		return text.to_owned();
+	};
+	if units == max && index + last.len_utf8() == text.len() {
 		return text.to_owned();
 	}
 
-	let mut units = 0;
-	let cut = text
-		.char_indices()
-		.find(|(_, char)| {
-			units += char.len_utf16();
-			units >= max.max(1)
-		})
-		.map_or(text, |(index, _)| &text[..index]);
-
+	let cut = &text[..index];
 	let end = ['\n', ' ']
 		.into_iter()
 		.filter_map(|boundary| cut.rfind(boundary))
@@ -98,11 +105,27 @@ pub fn html_text(root: scraper::ElementRef<'_>) -> String {
 }
 
 pub fn escape_html(text: &str) -> String {
-	text.replace('&', "&amp;")
-		.replace('<', "&lt;")
-		.replace('>', "&gt;")
-		.replace('"', "&quot;")
-		.replace('\'', "&#39;")
+	let mut html = String::with_capacity(text.len());
+	push_escaped_html(&mut html, text);
+	html
+}
+
+pub fn push_escaped_html(html: &mut String, text: &str) {
+	let mut start = 0;
+	for (i, byte) in text.bytes().enumerate() {
+		let entity = match byte {
+			b'&' => "&amp;",
+			b'<' => "&lt;",
+			b'>' => "&gt;",
+			b'"' => "&quot;",
+			b'\'' => "&#39;",
+			_ => continue,
+		};
+		html.push_str(&text[start..i]);
+		html.push_str(entity);
+		start = i + 1;
+	}
+	html.push_str(&text[start..]);
 }
 
 /// 1234567 -> 1,234,567
@@ -173,7 +196,6 @@ pub fn iso_date(timestamp: u32) -> String {
 regexes! {
 	BALANCED_LABEL = r"^(?:[^\[\]]|\[[^\[\]]*\])*$";
 	DISCORD_TAG = r"(?i)^<(?:(?:@[!&]?|#)[0-9]+|a?:\w+:[0-9]+|/[^<>:\r\n]+:[0-9]+|(?:t|id|sound|https?|mailto):[^<>\s]+)>";
-	VISIBLE_TEXT = r"[^\s*_~|]";
 }
 
 pub fn escape_markdown(text: &str) -> String {
@@ -183,7 +205,8 @@ pub fn escape_markdown(text: &str) -> String {
 // Discord can display the backslash itself in a masked link. Only escape
 // punctuation that can start formatting in its current context.
 fn escape_discord(text: &str, linked: bool) -> String {
-	let safe_brackets = linked && !text.contains("](") && BALANCED_LABEL.is_match(text);
+	let safe_brackets =
+		linked && !text.contains("](") && (!text.contains(['[', ']']) || BALANCED_LABEL.is_match(text));
 	let escape_stars = !linked || text.matches('*').nth(1).is_some();
 	let escape_underscores = !linked || text.matches('_').nth(1).is_some();
 	let mut out = String::with_capacity(text.len());
@@ -220,7 +243,8 @@ fn escape_discord(text: &str, linked: bool) -> String {
 
 /// Whether there is anything besides whitespace and markdown
 fn has_visible_text(text: &str) -> bool {
-	VISIBLE_TEXT.is_match(text)
+	text.chars()
+		.any(|ch| !ch.is_whitespace() && !matches!(ch, '*' | '_' | '~' | '|'))
 }
 
 // Flags, keycaps, and pictographs with their modifiers and joiners. ©, ® and ™ only count when forced to emoji style
@@ -240,6 +264,16 @@ pub fn title_link(text: &str, url: &str) -> String {
 }
 
 fn masked_link(text: &str, url: &str, format_label: impl FnOnce(&str) -> String) -> String {
+	// ASCII labels cannot contain emoji. Avoid compiling and running the
+	// Unicode patterns on the common path.
+	if text.is_ascii() {
+		return if has_visible_text(text) {
+			format!("[{}]({url})", format_label(text.trim()))
+		} else {
+			format!("{} <{url}>", format_label(text))
+		};
+	}
+
 	let label_start = LEADING_EMOJI.find(text).map_or(0, |found| found.end());
 	let (leading, rest) = text.split_at(label_start);
 
@@ -262,16 +296,40 @@ fn masked_link(text: &str, url: &str, format_label: impl FnOnce(&str) -> String)
 regexes! {
 	EMBEDDED_MEDIA = r"(?i)\[img\b[^\]]*\](?s:.)*?\[/img\]|\[previewyoutube\b[^\]]*\](?s:.)*?\[/previewyoutube\]";
 	ANY_TAG = r"\\\[|\[[^\]]*\]";
+	PARAGRAPH_BREAK = r"\[(?:/p|/h[123]|/list|br|\*)\]";
 	WHITESPACE = r"\s+";
 }
 
-/// Strips all of the bbcode from a description
-pub fn to_plain_text(description: &str) -> String {
+fn strip_bbcode(description: &str) -> Cow<'_, str> {
+	if !description.contains('[') {
+		return Cow::Borrowed(description);
+	}
 	let text = EMBEDDED_MEDIA.replace_all(description, "");
 	// Valve escapes bracketed headings in patch notes with a backslash.
-	let text = ANY_TAG.replace_all(&text, |m: &Captures| if &m[0] == r"\[" { "[" } else { "" });
+	match ANY_TAG.replace_all(&text, |m: &Captures| if &m[0] == r"\[" { "[" } else { "" }) {
+		Cow::Owned(clean) => Cow::Owned(clean),
+		Cow::Borrowed(_) => text,
+	}
+}
 
-	WHITESPACE.replace_all(&text, " ").trim().to_owned()
+pub fn to_plain_text(description: &str) -> String {
+	let text = strip_bbcode(description);
+	WHITESPACE.replace_all(text.trim(), " ").into_owned()
+}
+
+/// Preserve paragraph and list boundaries on detail cards. Strip media before
+/// splitting lines so a multiline image tag can't leave a URL behind.
+pub fn to_paragraphs(body: &str) -> String {
+	let body = PARAGRAPH_BREAK.replace_all(body, |tag: &Captures| if &tag[0] == "[*]" { "\n• " } else { "\n" });
+	let text = strip_bbcode(&body);
+	let mut result = String::new();
+	for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+		if !result.is_empty() {
+			result.push('\n');
+		}
+		result.push_str(&WHITESPACE.replace_all(line, " "));
+	}
+	result
 }
 
 /// Applied in order
@@ -307,10 +365,15 @@ regexes! {
 
 /// Turns Steam's bbcode into Discord's markdown
 pub fn format_workshop_text(text: &str) -> String {
-	let mut text = text.to_owned();
+	if !text.contains(['[', '\r']) {
+		return BLANK_LINES.replace_all(text.trim(), "\n\n").into_owned();
+	}
 
+	let mut text = Cow::Borrowed(text);
 	for (pattern, replacement) in BBCODE.iter() {
-		text = pattern.replace_all(&text, *replacement).into_owned();
+		if let Cow::Owned(changed) = pattern.replace_all(&text, *replacement) {
+			text = Cow::Owned(changed);
+		}
 	}
 
 	let text = QUOTE.replace_all(&text, |quote: &Captures| {
@@ -351,11 +414,20 @@ mod tests {
 	#[test]
 	fn truncates_on_boundaries() {
 		assert_eq!(truncate("short", 5), "short");
+		assert_eq!(truncate("🌙界", 3), "🌙界");
+		assert_eq!(truncate("🌙界", 4), "🌙界");
+		assert_eq!(truncate("🌙", 1), "…");
+		assert_eq!(truncate("abc", 0), "");
 		assert_eq!(truncate("hello big world", 12), "hello big…");
 		assert_eq!(truncate("aaaaaaaaaa", 5), "aaaa…");
 		assert_eq!(truncate("ab", 1), "…");
 		// Never splits a surrogate pair
 		assert_eq!(truncate("a😀😀😀", 4), "a😀…");
+	}
+
+	#[test]
+	fn escapes_html_in_one_pass() {
+		assert_eq!(escape_html("界<&amp;>\"'🌙"), "界&lt;&amp;amp;&gt;&quot;&#39;🌙");
 	}
 
 	#[test]
@@ -419,7 +491,15 @@ mod tests {
 	}
 
 	#[test]
+	fn preserves_paragraphs_and_lists_while_removing_embedded_media() {
+		let text = "[h2]Title[/h2][p]A  sentence[/p][img]a\nb[/img][list][*]One[*]Two[/list]End";
+		assert_eq!(to_paragraphs(text), "Title\nA sentence\n• One\n• Two\nEnd");
+	}
+
+	#[test]
 	fn converts_bbcode() {
+		assert_eq!(format_workshop_text("  plain\n\n\ntext  "), "plain\n\ntext");
+		assert_eq!(format_workshop_text("crlf\r\ntext"), "crlf\ntext");
 		assert_eq!(format_workshop_text("[h1]Hi[/h1]\r\n[b]a[/b] [u]b[/u]"), "## Hi\n**a** __b__");
 		assert_eq!(format_workshop_text("[quote]a\nb[/quote]"), "> a\n> b");
 		assert_eq!(

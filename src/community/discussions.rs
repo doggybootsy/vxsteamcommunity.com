@@ -1,7 +1,7 @@
 use super::{CACHE_SECONDS, Details, Group, Preview, app, group, public_json};
 use crate::{
 	steam,
-	text::{group_digits, to_plain_text, truncate},
+	text::{group_digits, to_paragraphs, to_plain_text, truncate},
 };
 use futures_util::future::join;
 use scraper::{Html, Selector};
@@ -64,9 +64,17 @@ impl Post {
 		Some((76561197960265728u64 + u64::from(account)).to_string())
 	}
 
-	pub fn body(&self) -> String {
+	fn text(&self) -> &str {
 		let full = self.full_text.as_deref().filter(|text| !text.trim().is_empty());
-		to_plain_text(full.or(self.textpreview.as_deref()).unwrap_or_default())
+		full.or(self.textpreview.as_deref()).unwrap_or_default()
+	}
+
+	pub fn body(&self) -> String {
+		to_paragraphs(self.text())
+	}
+
+	pub fn excerpt(&self) -> String {
+		to_plain_text(self.text())
 	}
 }
 
@@ -150,12 +158,13 @@ async fn topics(steamid: &str, forum: &str, ids: &[String], full: bool, key: &st
 pub(super) async fn discussion(group: Group, forum: &str, topic: &str, key: &str) -> Option<Preview> {
 	let result = topics(&group.id, forum, &[topic.to_owned()], true, key).await?;
 	let post = result.topics.into_iter().next()?;
-	let title = format!("{} :: {}", post.title, group.group_details.group_name);
-	let mut description = post.body();
+	let mut description = post.excerpt();
 	if let Some(author) = &post.author {
 		description = format!("by {}\n{description}", author.personaname);
 	}
-	let mut preview = Preview::new("Discussion", &title, description.trim_end(), group.group_details.avatar_full);
+	let mut preview =
+		Preview::new("Discussion", &post.title, description.trim_end(), group.group_details.avatar_full)
+			.with_context(&group.group_details.group_name);
 	preview.details = Details::Discussion(post);
 	Some(preview)
 }
@@ -163,6 +172,9 @@ pub(super) async fn discussion(group: Group, forum: &str, topic: &str, key: &str
 // Only IDs come from the pagination fragment. Titles, excerpts and visibility
 // come from GetTopicDetails, even for an empty page.
 fn topic_ids(fragment: &str) -> Vec<String> {
+	if fragment.is_empty() {
+		return Vec::new();
+	}
 	let fragment = Html::parse_fragment(fragment);
 	let selector = Selector::parse("[data-gidforumtopic]").expect("static forum selector");
 	let mut ids = Vec::new();
@@ -181,17 +193,17 @@ fn topic_ids(fragment: &str) -> Vec<String> {
 	ids
 }
 
-async fn populate(preview: &mut Preview, steamid: &str, path: &str, forum: &str, key: &str) {
-	let Ok(id) = steamid.parse::<u64>() else { return };
-	let account = id as u32;
+struct Forum {
+	description: String,
+	threads: Vec<Thread>,
+}
+
+async fn forum_page(steamid: &str, path: &str, forum: &str, key: &str) -> Option<Forum> {
+	let account = steamid.parse::<u64>().ok()? as u32;
 	let url = format!("https://steamcommunity.com/forum/{account}/General/render/{forum}/?start=0&count=3");
-	let Some(page) = public_json::<ForumPage>(&url).await.filter(|page| page.success == 1) else {
-		return;
-	};
+	let page = public_json::<ForumPage>(&url).await.filter(|page| page.success == 1)?;
 	let ids = topic_ids(&page.topics_html);
-	let Some(result) = topics(steamid, forum, &ids, false, key).await else {
-		return;
-	};
+	let result = topics(steamid, forum, &ids, false, key).await?;
 
 	// A built-in forum can return a localization token instead of a label.
 	let label = result.forum_details.name.trim();
@@ -203,48 +215,44 @@ async fn populate(preview: &mut Preview, steamid: &str, path: &str, forum: &str,
 		format!("Forum {forum}")
 	};
 	let noun = if page.total_count == 1 { "topic" } else { "topics" };
-	preview.description = format!("{name} • {} {noun}", group_digits(page.total_count));
-	if !result.topics.is_empty() {
-		let threads = result
-			.topics
-			.into_iter()
-			.map(|post| Thread {
-				url: format!("https://steamcommunity.com/{path}/{forum}/{}/", post.gidforumtopic),
-				post,
-			})
-			.collect();
-		preview.details = Details::Discussions(threads);
-	}
+	let description = format!("{name} • {} {noun}", group_digits(page.total_count));
+	let threads = result
+		.topics
+		.into_iter()
+		.map(|post| Thread {
+			url: format!("https://steamcommunity.com/{path}/{forum}/{}/", post.gidforumtopic),
+			post,
+		})
+		.collect();
+	Some(Forum { description, threads })
 }
 
-fn group_header(group: &Group) -> Preview {
-	let details = &group.group_details;
-	let title = format!("{} :: Discussions", details.group_name);
-	Preview::new("Discussions", &title, &details.headline, details.avatar_full.clone())
-}
-
-pub(super) async fn fetch(id: &str, forum: &str, key: &str) -> Option<Preview> {
-	let (game, group) = join(app(id), group("ogg", id)).await;
-	let mut preview = if let Some(game) = game {
-		let title = format!("{} :: Discussions", game.name);
-		Preview::new("Discussions", &title, &game.short_description, game.header_image)
-	} else {
-		group_header(group.as_ref()?)
+pub(super) async fn index(owner: &str, name: &str, forum: &str, key: &str) -> Option<Preview> {
+	// Only the Community lookup needs to finish before we can fetch topics.
+	// A slow Store response can arrive while the forum and authors load.
+	let store = async { if owner == "app" { app(name).await } else { None } };
+	let community = async {
+		let kind = if owner == "app" { "ogg" } else { owner };
+		let Some(group) = group(kind, name).await else { return (None, None) };
+		let path = if owner == "ogg" && name == "753" {
+			"discussions/forum".to_owned()
+		} else {
+			format!("{owner}/{name}/discussions")
+		};
+		let page = forum_page(&group.id, &path, forum, key).await;
+		(Some(group.group_details), page)
 	};
-	if let Some(group) = group {
-		populate(&mut preview, &group.id, &format!("app/{id}/discussions"), forum, key).await;
-	}
-	Some(preview)
-}
-
-pub(super) async fn group_index(owner: &str, name: &str, forum: &str, key: &str) -> Option<Preview> {
-	let group = group(owner, name).await?;
-	let mut preview = group_header(&group);
-	let path = if owner == "ogg" && name == "753" {
-		"discussions/forum".to_owned()
+	let (game, (group, page)) = join(store, community).await;
+	let (name, fallback, image) = if let Some(game) = game {
+		(game.name, game.short_description, game.header_image)
 	} else {
-		format!("{owner}/{name}/discussions")
+		let group = group?;
+		(group.group_name, group.headline, group.avatar_full)
 	};
-	populate(&mut preview, &group.id, &path, forum, key).await;
+	let description = page.as_ref().map_or(&fallback, |page| &page.description);
+	let mut preview = Preview::new("Discussions", "Discussions", description, image).with_context(&name);
+	if let Some(page) = page.filter(|page| !page.threads.is_empty()) {
+		preview.details = Details::Discussions(page.threads);
+	}
 	Some(preview)
 }

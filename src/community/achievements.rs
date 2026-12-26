@@ -1,4 +1,4 @@
-use super::{CACHE_SECONDS, Details, Preview, app};
+use super::{CACHE_SECONDS, Details, Preview, app, top_rows};
 use crate::{
 	steam,
 	text::{group_digits, truncate},
@@ -74,13 +74,13 @@ pub(super) async fn fetch(id: &str, key: &str) -> Option<Preview> {
 	let appid = id.parse::<u32>().ok()?;
 	let (game, result) = join(app(id), metadata(appid, key)).await;
 	let mut preview = if let Some(game) = game {
-		let title = format!("{} :: Achievements", game.name);
-		Preview::new("Achievements", &title, &game.short_description, game.header_image)
+		Preview::new("Achievements", "Achievements", &game.short_description, game.header_image)
+			.with_context(&game.name)
 	} else {
 		if result.as_ref()?.is_empty() {
 			return None;
 		}
-		Preview::new("Achievements", &format!("App {appid} :: Achievements"), "", None)
+		Preview::new("Achievements", "Achievements", "", None).with_context(&format!("App {appid}"))
 	};
 	let Some(mut achievements) = result else {
 		return Some(preview);
@@ -93,8 +93,8 @@ pub(super) async fn fetch(id: &str, key: &str) -> Option<Preview> {
 	// Count secret achievements, but don't reveal their names, icons or descriptions.
 	achievements.retain(|item| !item.hidden && !item.localized_name.trim().is_empty());
 	if achievements.iter().any(|item| item.percent.is_some()) {
-		achievements.retain(|item| item.percent.is_some());
-		achievements.sort_by(|a, b| a.percent.partial_cmp(&b.percent).unwrap_or(std::cmp::Ordering::Equal));
+		let ranked = achievements.into_iter().filter(|item| item.percent.is_some());
+		achievements = top_rows(ranked, 3, |a, b| a.percent < b.percent);
 		preview.description.push_str(" • Rarest public unlocks");
 	}
 	add_rows(&mut preview, appid, achievements);
@@ -153,7 +153,7 @@ pub(super) async fn player(preview: &mut Preview, id: &str, appid: &str, key: &s
 	preview.title = truncate(&format!("{} for {game}", preview.title), 200);
 	let noun = if total == 1 { "achievement" } else { "achievements" };
 	preview.description = format!("{} of {} {noun} unlocked", group_digits(unlocked), group_digits(total));
-	recent.sort_by_key(|item| std::cmp::Reverse(item.unlocked_at));
+	let recent = top_rows(recent, 3, |a, b| a.unlocked_at > b.unlocked_at);
 	add_rows(preview, game_id, recent);
 }
 

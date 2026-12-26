@@ -1,12 +1,14 @@
-use super::{SEPARATOR, text_display};
+use super::{push_row, row};
 use crate::{color::Tint, community::friends::Summary, emojis, text::group_digits};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(super) fn rows(parts: &mut Vec<Value>, data: &Summary, length: usize, extra: Option<Tint>) {
 	if length == 0 {
 		return;
 	}
-	let mut text = format!("{}**Friendship length**", emojis::ACTIVITY.optional(extra));
+	let title = format!("{}Friendship length", emojis::ACTIVITY.optional(extra));
+	let oldest = format!("{}Oldest known friendship since {}", emojis::CALENDAR.optional(extra), data.oldest_year);
+	let mut text = row(&title, &oldest);
 	for (label, count) in [
 		("Under a year", data.under_one),
 		("1–4 years", data.one_to_five),
@@ -17,8 +19,5 @@ pub(super) fn rows(parts: &mut Vec<Value>, data: &Summary, length: usize, extra:
 			text += &format!("\n{label} — **{}**", group_digits(count));
 		}
 	}
-	text +=
-		&format!("\n-# {}Oldest known friendship since {}", emojis::CALENDAR.optional(extra), data.oldest_year);
-	parts.push(json!({ "type": SEPARATOR }));
-	parts.push(text_display(text));
+	push_row(parts, text, None);
 }

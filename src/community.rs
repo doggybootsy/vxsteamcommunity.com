@@ -26,6 +26,20 @@ use std::collections::HashMap;
 
 const CACHE_SECONDS: u32 = 300;
 
+/// Keep only the rows a card can display. Inserting after ties preserves
+/// Steam's order without sorting a player's entire library or badge list.
+fn top_rows<T>(items: impl IntoIterator<Item = T>, limit: usize, before: impl Fn(&T, &T) -> bool) -> Vec<T> {
+	let mut rows = Vec::with_capacity(limit + 1);
+	for item in items {
+		let index = rows.partition_point(|row| !before(&item, row));
+		if index < limit {
+			rows.insert(index, item);
+			rows.truncate(limit);
+		}
+	}
+	rows
+}
+
 pub enum Details {
 	Standard,
 	Announcement(announcement::Post),
@@ -45,7 +59,7 @@ pub enum Details {
 	RecentGames(Vec<crate::profile::Game>),
 	Market(Vec<market::Listing>),
 	Submissions(Vec<Submission>),
-	Reviews { game: String, rating: String, total: u64, percent: f64, recent: usize, recent_positive: usize },
+	Reviews { rating: String, total: u64, percent: f64, recent: usize, recent_positive: usize },
 	Review { verdict: &'static str, stats: Vec<String>, text: String },
 }
 
@@ -60,7 +74,15 @@ pub struct Submission {
 	pub updated: Option<u64>,
 }
 
+// Keep the source separate from the title. A name or topic can itself contain punctuation.
+pub enum Context {
+	Owner(String),
+	Reviewer(String),
+	Subject(String),
+}
+
 pub struct Preview {
+	pub context: Option<Context>,
 	pub section: &'static str,
 	pub title: String,
 	pub description: String,
@@ -73,12 +95,52 @@ impl Preview {
 	fn new(section: &'static str, title: &str, description: &str, image: Option<String>) -> Self {
 		Self {
 			section,
+			context: None,
 			title: truncate(title, 200),
 			description: truncate(description, 900),
 			description_icon: None,
 			details: Details::Standard,
 			image: image.filter(|url| url.starts_with("https://")),
 		}
+	}
+
+	fn with_context(mut self, name: &str) -> Self {
+		self.context = Some(Context::Subject(truncate(name, 128)));
+		self
+	}
+
+	fn with_owner(mut self, name: &str) -> Self {
+		let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+		if !name.is_empty() {
+			let name = truncate(&name, 128);
+			self.context = Some(if self.section == "Review" {
+				Context::Reviewer(name)
+			} else {
+				Context::Owner(name)
+			});
+		}
+		self
+	}
+
+	pub fn heading_title(&self, limit: usize) -> String {
+		if let Some(Context::Owner(name)) = &self.context {
+			// Reserve room for the section label even on the shortest retry.
+			let name = truncate(name, limit.saturating_sub(32));
+			return truncate(&format!("{name}’s {}", self.title), limit);
+		}
+		truncate(&self.title, limit)
+	}
+
+	pub fn metadata_title(&self) -> String {
+		let title = &self.title;
+		let full = match &self.context {
+			Some(Context::Reviewer(name)) => format!("{name}’s review of {title}"),
+			Some(Context::Subject(name)) if self.section == "Discussion" => format!("{title} in {name}"),
+			Some(Context::Subject(name)) if self.section == "Announcements" => format!("{title} from {name}"),
+			Some(Context::Subject(name)) => format!("{title} for {name}"),
+			Some(Context::Owner(_)) | None => return self.heading_title(200),
+		};
+		truncate(&full, 200)
 	}
 
 	fn with_icon(mut self, icon: Icon) -> Self {
@@ -90,13 +152,13 @@ impl Preview {
 pub async fn fetch(target: Target<'_>, key: &str, deadline: http::Deadline) -> Option<Preview> {
 	match target {
 		Target::GameHub(id) => hub::fetch(id, key).await,
-		Target::AppReviews(id) => user::app_reviews(id, key).await,
+		Target::AppReviews(id) => hub::reviews(id, key).await,
 		Target::MarketApp(id) => market::fetch(Some(id), None).await,
 		Target::PopularFiles(query) => files::popular(query, key).await,
 		Target::Changelog { file, page } => changelog::fetch(file, page).await,
 		Target::Achievements(id) => achievements::fetch(id, key).await,
-		Target::AppDiscussions(id, forum) => discussions::fetch(id, forum, key).await,
-		Target::GroupDiscussions { owner, name, forum } => discussions::group_index(owner, name, forum, key).await,
+		Target::AppDiscussions(id, forum) => discussions::index("app", id, forum, key).await,
+		Target::GroupDiscussions { owner, name, forum } => discussions::index(owner, name, forum, key).await,
 
 		Target::UserSection { vanity, user, page } => {
 			let id = if vanity {
@@ -238,4 +300,27 @@ async fn group(owner: &str, name: &str) -> Option<Group> {
 		return None;
 	}
 	Some(group)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{Preview, top_rows};
+
+	#[test]
+	fn ranking_keeps_the_first_tied_rows_in_steam_order() {
+		let rows = [(1, "A"), (2, "B"), (2, "C"), (2, "D"), (3, "E")];
+		assert_eq!(top_rows(rows, 3, |a, b| a.0 > b.0), [(3, "E"), (2, "B"), (2, "C")]);
+		assert_eq!(top_rows(rows, 1, |a, b| a.1 < b.1), [(1, "A")]);
+	}
+
+	#[test]
+	fn long_names_leave_room_for_the_profile_section_on_compact_cards() {
+		let name = format!("Long\n{}", "界".repeat(95));
+		let preview = Preview::new("Screenshots", "Screenshots", "", None).with_owner(&name);
+		assert_eq!(preview.heading_title(200), preview.metadata_title());
+		let compact = preview.heading_title(64);
+		assert!(compact.starts_with("Long 界"));
+		assert!(compact.ends_with("…’s Screenshots"));
+		assert!(compact.encode_utf16().count() <= 64);
+	}
 }

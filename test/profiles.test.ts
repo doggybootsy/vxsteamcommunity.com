@@ -1,5 +1,13 @@
 import { expect, it, vi } from "vite-plus/test";
-import { OPEN, fetchWorker, componentPayload, mockProfile, preview, profile } from "./worker";
+import {
+	OPEN,
+	fetchWorker,
+	componentPayload,
+	expectHeading,
+	mockProfile,
+	preview,
+	profile,
+} from "./worker";
 
 it("shows lifetime playtime, ranked library links and a cover mosaic on the games page", async () => {
 	const requests = mockProfile(
@@ -25,8 +33,10 @@ it("shows lifetime playtime, ranked library links and a cover mosaic on the game
 	const html = await (await fetchWorker(preview + "games/")).text();
 	expect(requests).toHaveLength(3);
 	expect(html).toContain('property="og:description" content="5 games • 1,002h 15m played"');
-	const { components } = JSON.parse(componentPayload(html)).component;
-	expect(components[2].accessory.media.url).toBe("https://example.com/covers/30,20,40,10.png");
+	const payload = componentPayload(html);
+	expectHeading(payload, "Ven’s Games", "5 games • 1,002h 15m played");
+	const { components } = JSON.parse(payload).component;
+	expect(components[2].accessory.media.url).toBe("https://example.com/@/covers/30,20,40,10.png");
 	expect(components[2].components[0].content).toContain(
 		[
 			"**Most played**",
@@ -54,7 +64,7 @@ it("omits rankings and totals when Steam withholds playtime", async () => {
 	const html = await (await fetchWorker("https://example.com/profiles/765/games/")).text();
 	expect(html).toContain('property="og:description" content="2 games"');
 	const payload = componentPayload(html);
-	expect(payload).toContain("/covers/10,20.png");
+	expect(payload).toContain("https://example.com/@/covers/10,20.png");
 	expect(payload).not.toMatch(/Most played|1h/);
 });
 
@@ -78,12 +88,13 @@ it("uses two-week activity for the recent games tab and deduplicates titles by a
 	);
 	const html = await (await fetchWorker(preview + "games/?tab=recent")).text();
 	expect(requests).toHaveLength(3);
-	expect(html).toContain('property="og:title" content="Ven :: Recent Games"');
+	expect(html).toContain('property="og:title" content="Ven’s Recent games"');
 	expect(html).toContain(
 		'property="og:description" content="2 games • 3h 30m in the last two weeks"',
 	);
 	const payload = componentPayload(html);
-	expect(payload).toContain("Recently played");
+	expectHeading(payload, "Ven’s Recent games", "2 games • 3h 30m in the last two weeks");
+	expect(payload).toContain("Playtime by game");
 	expect(payload).toContain("[First](https://store.steampowered.com/app/20/) — 2h 15m");
 	expect(payload).toContain("[Second](https://store.steampowered.com/app/10/) — 1h 15m");
 	expect(payload.indexOf("[First]")).toBeLessThan(payload.indexOf("[Second]"));
@@ -124,6 +135,13 @@ it("shows public badge totals and progress toward the next Steam level", async (
 	expect(componentPayload(html)).toContain("Level 30 • 1 badge • 6,100 XP • 300 XP to next level");
 });
 
+it("preserves punctuation and escapes Markdown in the owner's name", async () => {
+	mockProfile({ personaname: "A :: *B*", profileurl: profile, communityvisibilitystate: 1 });
+	const html = await (await fetchWorker(preview + "friends/")).text();
+	expect(html).toContain('property="og:title" content="A :: *B*’s Friends"');
+	expectHeading(componentPayload(html), String.raw`A :: \*B\*’s Friends`, "Private profile");
+});
+
 it("only exposes the friend count on the friends page", async () => {
 	mockProfile({ personaname: "Ven", profileurl: profile, communityvisibilitystate: 3 }, (url) => {
 		expect(url.pathname).toBe("/ISteamUser/GetFriendList/v1/");
@@ -131,18 +149,18 @@ it("only exposes the friend count on the friends page", async () => {
 		return Response.json({ friendslist: { friends: [{ steamid: "hidden-friend" }] } });
 	});
 	const html = await (await fetchWorker(preview + "friends/")).text();
-	expect(componentPayload(html)).toContain("1 friend");
+	expectHeading(componentPayload(html), "Ven’s Friends", "1 friend");
 	expect(html).not.toContain("hidden-friend");
 });
 
 it.each([
-	"friends",
-	"games",
-	"games/?tab=recent",
-	"badges",
-	"badges/1/",
-	"gamecards/730/?border=1",
-])("skips private %s lookups", async (section) => {
+	["friends", "Friends"],
+	["games", "Games"],
+	["games/?tab=recent", "Recent games"],
+	["badges", "Badges"],
+	["badges/1/", "Badge"],
+	["gamecards/730/?border=1", "Game cards"],
+])("skips private %s lookups", async (section, title) => {
 	const requests = mockProfile({
 		personaname: "Ven",
 		profileurl: profile,
@@ -150,7 +168,7 @@ it.each([
 	});
 	const html = await (await fetchWorker("https://example.com/profiles/765/" + section)).text();
 	expect(requests).toHaveLength(1);
-	expect(componentPayload(html)).toContain("Private profile");
+	expectHeading(componentPayload(html), "Ven’s " + title, "Private profile");
 });
 
 it("summarizes friendship ages without exposing identities or individual timestamps", async () => {
@@ -169,7 +187,7 @@ it("summarizes friendship ages without exposing identities or individual timesta
 	const html = await (await fetchWorker("https://example.com/profiles/765/friends/")).text();
 	const payload = componentPayload(html);
 	expect(requests).toHaveLength(2);
-	expect(payload).toContain("5 friends");
+	expectHeading(payload, "Ven’s Friends", "5 friends");
 	expect(payload).toContain("Under a year — **1**");
 	expect(payload).toContain("1–4 years — **1**");
 	expect(payload).toContain("5+ years — **1**");
@@ -241,13 +259,14 @@ it("links three recent badges with their level, XP and available artwork", async
 	const html = await (await fetchWorker("https://example.com/profiles/765/badges/")).text();
 	expect(requests).toHaveLength(3);
 	const payload = componentPayload(html);
-	expect(payload).toContain("5 badges");
+	expectHeading(payload, "Ven’s Badges", "5 badges");
 	const { components } = JSON.parse(payload).component;
+	expect(components[0].content).not.toMatch(/\n.*Ven/);
 	expect(components[2].components[0].content).toContain(
 		"[Counter-Strike 2](https://steamcommunity.com/profiles/765/gamecards/730/?border=1)",
 	);
 	expect(components[2].components[0].content).toContain("Foil • Level 1 • 100 XP");
-	expect(components[4].components[0].content).toContain("<t:1710000000:D>");
+	expect(components[4].components[0].content).toContain("Earned <t:1710000000:D>");
 	expect(components[6].accessory.media.url).toContain("/02_years/steamyears5_80.png");
 	expect(components[6].components[0].content).toContain(
 		"[Years of Service](https://steamcommunity.com/profiles/765/badges/1)",
@@ -261,6 +280,8 @@ it("distinguishes an earned community badge from trading cards with the same bad
 	const html = await (await fetchWorker("https://example.com/" + path)).text();
 	expect(requests).toHaveLength(2);
 	const payload = componentPayload(html);
+	expectHeading(payload, "Ven’s Badge");
+	expect(payload).not.toContain("Earned badge");
 	expect(payload).toContain("[Years of Service](https://steamcommunity.com/profiles/765/badges/1)");
 	expect(payload).toContain("Level 5 • 250 XP");
 	expect(payload).not.toMatch(/gamecards|Game Collector|Steam Community/);
@@ -276,6 +297,7 @@ it.each(["", "?border=0", "?border=1"])(
 		const html = await (await fetchWorker("https://example.com/" + path + query)).text();
 		expect(requests).toHaveLength(3);
 		const payload = componentPayload(html);
+		expectHeading(payload, "Ven’s Game cards");
 		const destination = "https://steamcommunity.com/" + path + (foil ? "?border=1" : "");
 		expect(payload).toContain("[Counter-Strike 2](" + destination + ")");
 		expect(payload).toContain(foil ? "Foil • Level 1 • 100 XP" : "Level 4 • 400 XP");

@@ -10,10 +10,13 @@ if [ ! -x "$builder" ] || [ "$("$builder" --version)" != "$version" ]; then
 	# Cache only the executable, not the build tool's intermediate files.
 	(
 		unset CARGO_TARGET_DIR
-		CARGO_PROFILE_DEV_DEBUG=0 cargo install -q worker-build --version "=$version" \
+		CARGO_PROFILE_DEV_DEBUG=0 cargo install --locked -q worker-build --version "=$version" \
 			--debug --bin worker-build --root "$tools"
 	)
+else
+	echo "Using cached worker-build $version"
 fi
 
-"$builder" --release
+"$builder" --release . --locked
+# The Vite plugin loads .wasm imports as WebAssembly modules.
 perl -pi -e 's/import source /import /' build/index.js

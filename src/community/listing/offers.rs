@@ -90,7 +90,12 @@ impl Offer {
 
 	fn selected(self, total: Option<u64>) -> Metadata {
 		let currency = if self.currency == Some(1) { " USD" } else { "" };
-		let asking = (!self.price.trim().is_empty())
+		// Steam can return a zero subtotal for an unavailable sell order.
+		// Check for a nonzero digit without assuming a particular currency or decimal separator.
+		let asking = self
+			.price
+			.bytes()
+			.any(|b| matches!(b, b'1'..=b'9'))
 			.then(|| format!("{}{}", crate::text::truncate(&self.price, 32), currency));
 		Metadata { properties: self.properties(), item: self.description, total, selected: true, asking }
 	}

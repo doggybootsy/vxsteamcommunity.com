@@ -1,9 +1,9 @@
-use super::{SEPARATOR, illustrated_text, text_display, title_link};
+use super::{illustrated_text, push_row, quote, row, text_display, title_link};
 use crate::{
 	community::discussions::{Post, Thread},
 	text::{escape_markdown, group_digits, truncate},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 fn avatar(post: &Post) -> Option<&str> {
 	let image = post.author.as_ref()?.avatarfull.as_deref()?;
@@ -27,6 +27,8 @@ fn byline(post: &Post, linked: bool) -> String {
 	if let Some(posted) = post.originalpost_date.filter(|&time| time > 0) {
 		stats.push(format!("<t:{posted}:d>"));
 	}
+	let author = stats.join(" • ");
+	stats.clear();
 	if let Some(replies) = post.replies {
 		let noun = if replies == 1 { "reply" } else { "replies" };
 		stats.push(format!("{} {noun}", group_digits(u64::from(replies))));
@@ -37,18 +39,16 @@ fn byline(post: &Post, linked: bool) -> String {
 	if post.locked {
 		stats.push("Locked".to_owned());
 	}
-	stats.join(" • ")
+	if author.is_empty() {
+		stats.join(" • ")
+	} else if stats.is_empty() {
+		author
+	} else {
+		format!("{author}\n-# {}", stats.join(" • "))
+	}
 }
 
-pub(super) fn topic(
-	parts: &mut Vec<Value>,
-	title: &str,
-	section: &str,
-	image: Option<&str>,
-	post: &Post,
-	length: usize,
-) {
-	let mut heading = format!("-# {section}Discussion\n## {title}");
+pub(super) fn topic(parts: &mut Vec<Value>, mut heading: String, image: Option<&str>, post: &Post, length: usize) {
 	let author = byline(post, true);
 	if !author.is_empty() {
 		heading += &format!("\n-# {author}");
@@ -59,8 +59,7 @@ pub(super) fn topic(
 	}
 	let body = post.body();
 	if !body.is_empty() {
-		let quote = escape_markdown(&truncate(&body, length));
-		parts.push(text_display(format!("> {quote}")));
+		parts.push(text_display(quote(&truncate(&body, length))));
 	}
 	if let Some(last) = post
 		.lastpost_date
@@ -76,18 +75,13 @@ pub(super) fn rows(parts: &mut Vec<Value>, items: &[Thread], length: usize) {
 	}
 	for item in items {
 		let post = &item.post;
-		let mut text = format!("**{}**", title_link(&truncate(&post.title, 96), &item.url));
-		let author = byline(post, false);
-		if !author.is_empty() {
-			text += &format!("\n-# {author}");
-		}
+		let mut text = row(&title_link(&truncate(&post.title, 96), &item.url), &byline(post, false));
 		if length >= 500 {
-			let excerpt = post.body();
+			let excerpt = post.excerpt();
 			if !excerpt.is_empty() {
-				text += &format!("\n-# {}", escape_markdown(&truncate(&excerpt, length / 5)));
+				text += &format!("\n{}", quote(&truncate(&excerpt, super::ROW_EXCERPT.min(length / 5))));
 			}
 		}
-		parts.push(json!({ "type": SEPARATOR }));
-		parts.push(illustrated_text(text, avatar(post).filter(|_| length >= 750)));
+		push_row(parts, text, avatar(post).filter(|_| length >= 750));
 	}
 }

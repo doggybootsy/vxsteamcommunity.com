@@ -122,7 +122,7 @@ fn https(url: &Url) -> bool {
 	url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
 }
 
-fn cdn(url: &Url) -> bool {
+pub(crate) fn cdn(url: &Url) -> bool {
 	https(url)
 		&& url
 			.host_str()
@@ -137,24 +137,32 @@ pub async fn get(url: &str, headers: Value, cache_seconds: u32) -> Result<Respon
 	send(url, headers, cache_seconds).await?.success()
 }
 
+/// Steam API methods already have a parsed URL for their query parameters.
+pub async fn get_url(url: Url, headers: Value, cache_seconds: u32) -> Result<Response, Error> {
+	request(url, headers, cache_seconds, false).await?.success()
+}
+
+fn parse(url: &str) -> Result<Url, Error> {
+	Url::parse(url).map_err(|_| Error::InvalidRequest)
+}
+
 /// Return the status when a missing public document must suppress API fallbacks.
 pub async fn send(url: &str, headers: Value, cache_seconds: u32) -> Result<Response, Error> {
-	request(url, headers, cache_seconds, false).await
+	request(parse(url)?, headers, cache_seconds, false).await
 }
 
 pub async fn image(url: &str, cache_seconds: u32) -> Result<Response, Error> {
-	request(url, json!({}), cache_seconds, true).await?.success()
+	request(parse(url)?, json!({}), cache_seconds, true).await?.success()
 }
 
 pub async fn gif_header(url: &str, cache_seconds: u32) -> Result<Vec<u8>, Error> {
-	let response = request(url, json!({"Range": "bytes=0-9"}), cache_seconds, true)
+	let response = request(parse(url)?, json!({"Range": "bytes=0-9"}), cache_seconds, true)
 		.await?
 		.success()?;
 	read(response, 10, true).await
 }
 
-async fn request(url: &str, headers: Value, cache_seconds: u32, image: bool) -> Result<Response, Error> {
-	let mut url = Url::parse(url).map_err(|_| Error::InvalidRequest)?;
+async fn request(mut url: Url, headers: Value, cache_seconds: u32, image: bool) -> Result<Response, Error> {
 	let timeout = if image { IMAGE_MS } else { DOCUMENT_MS };
 	let mut deadline = Delay::from(Duration::from_millis(timeout));
 	// Build cf by hand: worker::CfProperties would send an empty cache key and TTL 0.
@@ -222,11 +230,12 @@ async fn read(response: Response, limit: usize, prefix: bool) -> Result<Vec<u8>,
 	if !prefix && length.is_some_and(|n| n > limit as u64) {
 		return Err(Error::TooLarge);
 	}
-	let raw = match inner.body() {
+	let raw = match inner.into_parts().1 {
 		ResponseBody::Empty => return Ok(Vec::new()),
-		ResponseBody::Stream(stream) => stream.clone(),
-		ResponseBody::Body(body) if prefix || body.len() <= limit => {
-			return Ok(body[..body.len().min(limit)].to_vec());
+		ResponseBody::Stream(stream) => stream,
+		ResponseBody::Body(mut body) if prefix || body.len() <= limit => {
+			body.truncate(limit);
+			return Ok(body);
 		}
 		ResponseBody::Body(_) => return Err(Error::TooLarge),
 	};
@@ -235,6 +244,9 @@ async fn read(response: Response, limit: usize, prefix: bool) -> Result<Vec<u8>,
 	let mut stream = ReadableStream::from_raw(raw.unchecked_into())
 		.try_into_stream()
 		.map_err(|_| Error::Network)?;
+	// Content-Length is a hint. Cap speculative allocation for a stalled or
+	// dishonest peer, and always enforce the limit on the stream itself.
+	let capacity = (length.unwrap_or_default().min(256 * 1024) as usize).min(limit);
 	let mut bytes = Vec::new();
 	let mut empty_chunks = 0;
 	while let Some(chunk) = race(&mut deadline, stream.next()).await? {
@@ -256,10 +268,21 @@ async fn read(response: Response, limit: usize, prefix: bool) -> Result<Vec<u8>,
 		if !prefix && len > remaining {
 			return Err(Error::TooLarge);
 		}
-		let count = len.min(remaining);
+		let chunk = if len > remaining {
+			data.subarray(0, remaining as u32)
+		} else {
+			data
+		};
 		let offset = bytes.len();
-		bytes.resize(offset + count, 0);
-		data.subarray(0, count as u32).copy_to(&mut bytes[offset..]);
+		if offset == 0 && capacity <= len {
+			bytes = chunk.to_vec();
+		} else {
+			if offset == 0 {
+				bytes.reserve_exact(capacity);
+			}
+			bytes.resize(offset + len.min(remaining), 0);
+			chunk.copy_to(&mut bytes[offset..]);
+		}
 		if prefix && bytes.len() == limit {
 			return Ok(bytes);
 		}

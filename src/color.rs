@@ -67,6 +67,17 @@ pub fn random_tint() -> Tint {
 	PALETTE[index as usize]
 }
 
+impl Tint {
+	/// Accept one canonical URL spelling per palette color.
+	pub fn from_hex(hex: &str) -> Option<Self> {
+		if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+			return None;
+		}
+		let rgb = u32::from_str_radix(hex, 16).ok()?;
+		PALETTE.iter().find(|tint| tint.rgb == rgb).copied()
+	}
+}
+
 impl Default for Tint {
 	fn default() -> Self {
 		STEAM
@@ -96,31 +107,37 @@ fn channels(rgb: u32) -> [f64; 3] {
 	[r, g, b].map(f64::from)
 }
 
-fn brightness(rgb: u32) -> f64 {
-	channels(rgb).iter().sum::<f64>() / 3.0
-}
-
 const MIN_CHROMA: f64 = 32.0;
 
 fn nearest(rgb: u32) -> Tint {
-	let (hue, chroma) = hue_chroma(channels(rgb));
-
-	// For near-grays, hue is unstable. Compare brightness only among neutral tints.
+	let source = channels(rgb);
+	let (hue, chroma) = hue_chroma(source);
+	let brightness = source.iter().sum::<f64>() / 3.0;
 	let neutral = chroma < MIN_CHROMA;
-	let distance = |tint: &Tint| {
-		if neutral {
-			return (brightness(rgb) - brightness(tint.rgb)).abs();
+	let mut best = STEAM;
+	let mut closest = f64::INFINITY;
+
+	for &tint in &PALETTE {
+		let candidate = channels(tint.rgb);
+		let (other_hue, other_chroma) = hue_chroma(candidate);
+		if (other_chroma < MIN_CHROMA) != neutral {
+			continue;
 		}
 
-		let delta = (hue - hue_chroma(channels(tint.rgb)).0).abs();
-		delta.min(1.0 - delta)
-	};
+		// For near-grays, hue is unstable. Compare brightness instead.
+		let distance = if neutral {
+			(brightness - candidate.iter().sum::<f64>() / 3.0).abs()
+		} else {
+			let delta = (hue - other_hue).abs();
+			delta.min(1.0 - delta)
+		};
 
-	PALETTE
-		.into_iter()
-		.filter(|t| (hue_chroma(channels(t.rgb)).1 < MIN_CHROMA) == neutral)
-		.min_by(|a, b| distance(a).total_cmp(&distance(b)))
-		.unwrap_or(STEAM)
+		if distance < closest {
+			closest = distance;
+			best = tint;
+		}
+	}
+	best
 }
 
 const HUE_BUCKETS: usize = 24;
@@ -143,17 +160,17 @@ impl Bucket {
 	}
 }
 
-/// Picks the most prominent hue from rgba pixels, images without much color use their average instead
-pub fn image_tint(pixels: &[u8]) -> Option<Tint> {
+/// Pick the most prominent hue, falling back to the average for muted images.
+pub fn image_tint(pixels: impl IntoIterator<Item = [u8; 4]>) -> Option<Tint> {
 	let mut average = Bucket::default();
 	let mut hues = [Bucket::default(); HUE_BUCKETS];
 
-	for pixel in pixels.as_chunks::<4>().0 {
-		if pixel[3] < 128 {
+	for [r, g, b, alpha] in pixels {
+		if alpha < 128 {
 			continue;
 		}
 
-		let rgb = [pixel[0], pixel[1], pixel[2]].map(f64::from);
+		let rgb = [r, g, b].map(f64::from);
 		average.add(rgb, 1.0);
 
 		let (hue, chroma) = hue_chroma(rgb);
@@ -185,8 +202,10 @@ pub fn image_tint(pixels: &[u8]) -> Option<Tint> {
 
 /// Stable color for items that don't have a usable thumbnail
 pub fn fallback_tint(creator_id: &str, item_id: &str) -> Tint {
-	let hash = format!("{creator_id}:{item_id}")
+	let hash = creator_id
 		.encode_utf16()
+		.chain([b':' as u16])
+		.chain(item_id.encode_utf16())
 		.fold(0u32, |hash, unit| (hash ^ u32::from(unit)).wrapping_mul(0x45d9f3b));
 
 	nearest(hash >> 8)
@@ -198,19 +217,19 @@ mod tests {
 
 	#[test]
 	fn small_vivid_area_beats_dull_background() {
-		let mut pixels = [90, 90, 90, 255].repeat(95);
-		pixels.extend([250, 10, 10, 255].repeat(5));
+		let mut pixels = vec![[90, 90, 90, 255]; 95];
+		pixels.extend([[250, 10, 10, 255]; 5]);
 
-		assert_eq!(image_tint(&pixels), Some(nearest(0xff0000)));
+		assert_eq!(image_tint(pixels), Some(nearest(0xff0000)));
 	}
 
 	#[test]
 	fn gray_images_use_neutral_tints() {
-		assert_eq!(image_tint(&[[0, 0, 0, 255], [100, 100, 100, 255]].concat()), Some(tint("slate", 0x8591a4)));
+		assert_eq!(image_tint([[0, 0, 0, 255], [100, 100, 100, 255]]), Some(tint("slate", 0x8591a4)));
 	}
 
 	#[test]
 	fn transparent_pixels_are_ignored() {
-		assert_eq!(image_tint(&[255, 0, 0, 0]), None);
+		assert_eq!(image_tint([[255, 0, 0, 0]]), None);
 	}
 }

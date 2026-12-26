@@ -9,6 +9,7 @@
         "@cloudflare/vite-plugin": "^2.0.0",
         "@cloudflare/vitest-plugin": "^1.8.3",
         "cf": "^1.4.0",
+        "miniflare": "5.20261217.1",
         "typescript": "^7.0.2",
         "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
         "vite-plus": "1.10.0",

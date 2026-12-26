@@ -272,17 +272,23 @@ pub(super) async fn fetch(appid: Option<&str>, query: Option<&str>) -> Option<Pr
 		.as_ref()
 		.map(|g| g.name.as_str())
 		.or_else(|| results.as_ref().ok()?.game.as_deref());
-	let title = match (name, id) {
-		(Some(name), _) => format!("{} :: Community Market", truncate(name, 120)),
-		(None, Some(id)) => format!("Steam App {id} :: Community Market"),
-		_ => "Steam Community Market".to_owned(),
+	let context = name
+		.map(|name| truncate(name, 120))
+		.or_else(|| id.map(|id| format!("Steam App {id}")));
+	let title = if context.is_some() {
+		"Community Market"
+	} else {
+		"Steam Community Market"
 	};
 	let (section, icon) = if query.is_some() {
 		("Market search", emojis::SEARCH)
 	} else {
 		("Community Market", emojis::LINK)
 	};
-	let mut preview = Preview::new(section, &title, "", game.and_then(|g| g.header_image)).with_icon(icon);
+	let mut preview = Preview::new(section, title, "", game.and_then(|g| g.header_image)).with_icon(icon);
+	if let Some(name) = context {
+		preview = preview.with_context(&name);
+	}
 	match results {
 		Ok(page) => {
 			preview.description = page.summary;

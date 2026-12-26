@@ -1,5 +1,13 @@
 import { expect, it, vi } from "vite-plus/test";
-import { OPEN, fetchWorker, componentPayload, mockCommunity, profile, redPixel } from "./worker";
+import {
+	OPEN,
+	fetchWorker,
+	componentPayload,
+	expectHeading,
+	mockCommunity,
+	profile,
+	redPixel,
+} from "./worker";
 
 function mockInventory(inventory: object) {
 	const requests: Array<Request> = [];
@@ -46,8 +54,8 @@ it("links distinct public Community items by asset, class and instance", async (
 	expect(requests[0].url).toBe("https://steamcommunity.com/inventory/765/753/6?l=english&count=12");
 	expect(requests[0].headers.has("cookie")).toBe(false);
 	const payload = componentPayload(html);
+	expectHeading(payload, "Ven’s Inventory", "1,300 Steam Community items");
 	const { components } = JSON.parse(payload).component;
-	expect(components[0].content).toContain("1,300 Steam Community items");
 	expect(components[2].accessory.media.url).toBe(
 		"https://community.fastly.steamstatic.com/economy/image/icon-_123/128fx128f",
 	);
@@ -193,7 +201,7 @@ it("fetches exact Market metadata, USD prices and daily volume independently", a
 		"https://community.fastly.steamstatic.com/economy/image/rifle123/128fx128f",
 	);
 	expect(components[0].components[0].content).toContain("Rifle • Classified");
-	expect(components[0].components[0].content).toContain(
+	expect(components[2].content).toContain(
 		"Lowest $3.00 USD • Median $5.00 USD • 1,200 sold in 24h",
 	);
 });
@@ -217,7 +225,7 @@ it("shows a Market group with a missing group name, large artwork and numeric vo
 	expect(components[0].accessory.media.url).toBe(
 		"https://community.fastly.steamstatic.com/economy/image/large/512fx512f",
 	);
-	expect(components[0].components[0].content).toContain("Lowest $2.00 USD • 1,234 sold in 24h");
+	expect(components[2].content).toContain("Lowest $2.00 USD • 1,234 sold in 24h");
 });
 
 it("uses Market group metadata when price history is unavailable", async () => {
@@ -338,7 +346,7 @@ it("uses matching game and asset metadata when the Store and Market names are mi
 	]);
 	const html = await (await fetchWorker("https://example.com/market/app/440")).text();
 	const { components } = JSON.parse(componentPayload(html)).component;
-	expect(components[0].content).toContain("Team Fortress 2 :: Community Market");
+	expectHeading(componentPayload(html), "Community Market", "Team Fortress 2");
 	expect(components[2].components[0].content).toContain(
 		"[Blue Hat](https://steamcommunity.com/market/listings/440/G123)",
 	);
@@ -623,16 +631,14 @@ it("selects the exact 64-bit listing and preserves its query in every destinatio
 	const html = await (await fetchWorker("https://example.com/" + detailPath)).text();
 	const payload = componentPayload(html);
 	const { components } = JSON.parse(payload).component;
-	expect(components).toMatchObject([{ type: 9 }, { type: 1 }]);
+	expect(components).toMatchObject([{ type: 9 }, { type: 14 }, { type: 10 }, { type: 1 }]);
 	const heading: string = components[0].components[0].content;
-	const [title, details] = heading.split("\n");
-	expect(title).toContain("Huntsman Knife | Gamma Doppler");
-	expect(title).not.toContain("Factory New");
-	expect(details).toContain("Factory New • Covert Knife");
+	expectHeading(payload, "★ Huntsman Knife | Gamma Doppler", "Counter-Strike 2");
+	expect(heading.split("\n")[2]).toContain("Factory New • Covert Knife");
 	expect(payload).toContain("Wear 0.024990 • Pattern 733");
 	expect(payload).not.toContain("Market overview");
 	expect(html).toContain(`property="og:title" content="${knife.market_name}"`);
-	expect(payload).toContain("Asking $235.46 USD");
+	expect(components[2].content).toContain("**Asking $235.46 USD**");
 	expect(payload).not.toMatch(/999\.99|Other variant/);
 	expect(payload).toContain(OPEN + detailPath);
 	expect(html).toContain("https://steamcommunity.com/" + detailPath.replace("&", "&amp;"));
@@ -644,6 +650,25 @@ it("uses verified Steam order metadata when the selected listing moved off the f
 	const html = await (await fetchWorker("https://example.com/" + detailPath)).text();
 	expect(componentPayload(html)).toContain("Asking $235.46 USD");
 });
+
+it.each(["€0.00", "0,00€"])(
+	"keeps the selected item without a placeholder price of %s",
+	async (price) => {
+		mockOrders([other], {
+			appid: 730,
+			success: true,
+			initialSelectedListing: { ...selected, strSubtotal: price, eCurrency: 3 },
+		});
+		const payload = componentPayload(
+			await (await fetchWorker("https://example.com/" + detailPath)).text(),
+		);
+		expect(payload).toContain("Wear 0.024990 • Pattern 733");
+		expect(payload).toContain("Price unavailable for this listing");
+		expect(payload).toContain("Median $215.01 USD");
+		expect(payload).not.toContain("Asking");
+		expect(payload).not.toContain(price);
+	},
+);
 
 it.each([
 	other,
@@ -783,10 +808,11 @@ it.each([groupPath, detailPath])(
 		const text: string = components[0].components[0].content;
 		expect(text).toContain("Huntsman Knife");
 		expect(text).toContain("263 listings");
-		expect(text).toContain("Median $215.01 USD • 12 sold in 24h");
+		expect(components[2].content).toContain("Median $215.01 USD • 12 sold in 24h");
 		expect(components[0].accessory.media.url).toContain("/economy/image/knife/");
 		expect(text.includes("Pattern 733")).toBe(path === detailPath);
-		expect(text.includes("Asking $235.46 USD")).toBe(path === detailPath);
+		const prices: string = components[2].content;
+		expect(prices.includes("Asking $235.46 USD")).toBe(path === detailPath);
 		expect(text.includes("Factory New")).toBe(path === detailPath);
 		expect(text).not.toContain(group);
 		expect(payload).toContain(OPEN + path);

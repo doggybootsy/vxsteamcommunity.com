@@ -1,9 +1,9 @@
-use super::{SEPARATOR, illustrated_text};
+use super::{push_row, row};
 use crate::{
 	community::achievements::Achievement,
 	text::{escape_markdown, truncate},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(super) fn rows(parts: &mut Vec<Value>, items: &[Achievement], length: usize) {
 	if length == 0 {
@@ -11,21 +11,21 @@ pub(super) fn rows(parts: &mut Vec<Value>, items: &[Achievement], length: usize)
 	}
 	for item in items {
 		let name = escape_markdown(&truncate(&item.localized_name, 72));
-		let mut text = format!("**{name}**");
+		let mut stats = Vec::new();
+		if let Some(time) = item.unlocked_at {
+			stats.push(format!("Unlocked <t:{time}:d>"));
+		}
 		if let Some(percent) = item.percent {
 			if percent > 0.0 && percent < 0.1 {
-				text += " • Under 0.1% of players";
+				stats.push("Under 0.1% of players".to_owned());
 			} else {
-				text += &format!(" • {percent:.1}% of players");
+				stats.push(format!("{percent:.1}% of players"));
 			}
 		}
-		if let Some(time) = item.unlocked_at {
-			text += &format!("\n-# Unlocked <t:{time}:d>");
-		}
+		let mut text = row(&name, &stats.join(" • "));
 		if length >= 750 && !item.localized_desc.is_empty() {
-			text += &format!("\n-# {}", escape_markdown(&truncate(&item.localized_desc, 120)));
+			text += &format!("\n{}", escape_markdown(&truncate(&item.localized_desc, super::ROW_EXCERPT)));
 		}
-		parts.push(json!({ "type": SEPARATOR }));
-		parts.push(illustrated_text(text, item.icon.as_deref().filter(|_| length >= 500)));
+		push_row(parts, text, item.icon.as_deref().filter(|_| length >= 500));
 	}
 }

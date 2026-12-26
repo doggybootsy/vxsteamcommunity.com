@@ -1,4 +1,4 @@
-use super::illustrated_text;
+use super::{heading, illustrated_text, push_row, row};
 use crate::{community::listing::Stats, text::escape_markdown};
 use serde_json::Value;
 
@@ -16,24 +16,29 @@ fn split_exterior(title: &str) -> (&str, Option<&str>) {
 
 pub(super) fn details(section: &str, title: &str, image: Option<&str>, stats: &Stats) -> Vec<Value> {
 	let (name, exterior) = split_exterior(title);
-	let mut text = format!("### {name}\n-# {section}{}", escape_markdown(&stats.game));
+	let mut subtitle = format!("{section}{}", escape_markdown(&stats.game));
+	let mut attributes = Vec::new();
 	for label in exterior.into_iter().chain(stats.attributes.iter().map(String::as_str)) {
 		let label = if name.starts_with('★') {
 			label.trim_start_matches("★ ")
 		} else {
 			label
 		};
-		text += &format!(" • {}", escape_markdown(label));
+		attributes.push(escape_markdown(label));
+	}
+	if !attributes.is_empty() {
+		subtitle += &format!("\n{}", attributes.join(" • "));
 	}
 	if !stats.properties.is_empty() {
-		text += &format!("\n-# {}", escape_markdown(&stats.properties.join(" • ")));
+		subtitle += &format!("\n{}", escape_markdown(&stats.properties.join(" • ")));
 	}
+	let mut parts = vec![illustrated_text(heading(name, &subtitle), image)];
+	// Give prices the full width below the item thumbnail.
+	let prices = escape_markdown(&stats.prices.join(" • "));
 	if let Some(selection) = &stats.selection {
-		text += &format!("\n**{}**", escape_markdown(selection));
+		push_row(&mut parts, row(&escape_markdown(selection), &prices), None);
+	} else if !prices.is_empty() {
+		push_row(&mut parts, prices, None);
 	}
-	if !stats.prices.is_empty() {
-		let prefix = if stats.selection.is_some() { "-# " } else { "" };
-		text += &format!("\n{prefix}{}", escape_markdown(&stats.prices.join(" • ")));
-	}
-	vec![illustrated_text(text, image)]
+	parts
 }

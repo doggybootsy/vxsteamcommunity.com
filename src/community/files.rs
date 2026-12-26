@@ -61,8 +61,7 @@ pub(super) async fn popular(browse: Browse, key: &str) -> Option<Preview> {
 	let request = steam::unified::<Files>("IPublishedFileService/QueryFiles/v1", browse.query(), key);
 	let (game, result) = join(header, request).await;
 	let mut preview = if let Some(game) = game {
-		let title = format!("{} :: {section}", game.name);
-		Preview::new(section, &title, &game.short_description, game.header_image)
+		Preview::new(section, section, &game.short_description, game.header_image).with_context(&game.name)
 	} else if appid == 0 {
 		Preview::new(section, "Steam Workshop", "Browse community creations", None).with_icon(emojis::LINK)
 	} else {
@@ -78,7 +77,7 @@ pub(super) async fn popular(browse: Browse, key: &str) -> Option<Preview> {
 		} else {
 			file.app_name.clone()
 		};
-		Preview::new(section, &format!("{name} :: {section}"), "", None)
+		Preview::new(section, section, "", None).with_context(&name)
 	};
 	if let Ok(files) = result {
 		let empty = files.total == 0 && files.publishedfiledetails.is_empty();

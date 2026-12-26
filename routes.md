@@ -16,7 +16,7 @@ Paths are relative to `https://vxsteamcommunity.com`. Replace `{user}` with eith
 
 Individual screenshots and artwork show the title, creator, statistics, and formatted description above one large image at its original aspect ratio. When available, the game's icon appears to the right of the title. Browse pages use small thumbnails for each row. Workshop items, collections, guides, and videos can include a multi-image gallery.
 
-**Video files** use an inline gallery player for direct MP4, WebM, and MOV files on Steam's CDN. YouTube videos show a large poster and a YouTube button on the same Steam card.
+**Video files** use an inline gallery player for direct MP4, WebM, and MOV files on Steam's CDN. YouTube videos show a large poster. The card and play logo share an accent color sampled from the original poster. The YouTube button opens the video.
 
 **Workshop lists** show up to three public entries. The default is the past week's trends. Browse links support `section=collections`, `searchtext`, `p`, `days`, `requiredtags[]`, and `excludedtags[]`. Public sorting options include `trend`, `mostrecent`, `toprated`, `mostsubscribed`, and `lastupdated`. Change notes also accept `p`.
 
@@ -132,13 +132,20 @@ Repeated slashes and optional trailing slashes are accepted. Unrelated query par
 
 ## VX utility routes
 
-| Path                 | Purpose                                                                                          |
-| -------------------- | ------------------------------------------------------------------------------------------------ |
-| `/`                  | Homepage.                                                                                        |
-| `/public/{path}`     | Serves files from `public/` directly, including `/public/privacy/info` and raw Markdown.         |
-| `/privacy`           | Privacy policy page.                                                                             |
-| `/open/{path}`       | Opens a supported destination in Steam with a web fallback. Unsupported destinations return 404. |
-| `/covers/{list}.png` | Generates the game cover mosaic for profile cards.                                               |
+| Path                                    | Purpose                                                                                                           |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `/`                                     | Homepage.                                                                                                         |
+| `/privacy`                              | Privacy policy page.                                                                                              |
+| `/privacy/info`                         | Lists the current and previous policy dates.                                                                      |
+| `/privacy/{date}.md`                    | Serves the Markdown for a published policy.                                                                       |
+| `/open/{path}`                          | Opens a supported destination in Steam with a web fallback. Unsupported destinations return 404.                  |
+| `/@/covers/{list}.png`                  | Generates a cover mosaic from one to nine distinct app IDs separated by commas.                                   |
+| `/@/game-icons/{appid}.png`             | Serves the game's PNG icon by app ID. Falls back to Steam's community JPEG when available.                        |
+| `/@/youtube-cover/{videoid}/{tint}.jpg` | Adds a centered play logo to the video cover. The tint is a six-digit lowercase hex color from the embed palette. |
+
+VX reserves `/@/` for its own resources. For example, `/@/covers/620,730.png` combines two game covers. Unknown paths under `/@/` return 404 locally.
+
+Valid older `/covers/` and `/game-icons/` links temporarily redirect to their current paths with HTTP 307 and `Cache-Control: no-store`. At 21:30 UTC on January 9, 2027, those older links begin returning HTTP 410 Gone. The `/@/` URLs stay active.
 
 ### Editing the privacy page
 

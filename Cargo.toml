@@ -9,7 +9,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = [
+	"alloc",
+	"async-await-macro",
+] }
 image = { version = "0.25", default-features = false, features = [
 	"gif",
 	"ico",
@@ -22,6 +25,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 quick-xml = { version = "0.42.0", features = ["serialize", "escape-html"] }
 regex = { version = "1", default-features = false, features = [
 	"std",
+	"perf",
 	"unicode-bool",
 	"unicode-case",
 	"unicode-perl",
@@ -34,9 +38,9 @@ worker = "0.9"
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+# Keep dependencies reusable and parallelize the Worker on the 2–4 vCPU builders.
+codegen-units = 4
 
-# Removes the function names, https://developers.cloudflare.com/workers/languages/rust/#binary-size-wasm-opt
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-O"]
+# This pass runs even when Cargo has nothing to recompile.
+wasm-opt = ["-O1"]

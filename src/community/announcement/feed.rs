@@ -115,8 +115,8 @@ pub(crate) async fn list(owner: &str, name: &str) -> Option<Preview> {
 		.image
 		.map(|img| img.url)
 		.or_else(|| group?.group_details.avatar_full);
-	let title = format!("{name} :: Announcements");
-	let mut preview = Preview::new("Announcements", &title, &format!("Latest • {}", first.title), image);
+	let mut preview = Preview::new("Announcements", "Announcements", &format!("Latest • {}", first.title), image)
+		.with_context(name);
 	preview.details = Details::Announcements(entries);
 	Some(preview)
 }

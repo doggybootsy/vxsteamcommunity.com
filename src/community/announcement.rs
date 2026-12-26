@@ -6,7 +6,7 @@ pub(super) use feed::list;
 use super::{Details, Preview, app, group, public_json};
 use crate::{
 	steam,
-	text::{to_plain_text, truncate},
+	text::{to_paragraphs, truncate},
 };
 use futures_util::future::join;
 use serde::Deserialize;
@@ -72,23 +72,6 @@ fn banner(data: &str, clan: u32) -> Option<String> {
 		})
 }
 
-fn excerpt(body: &str) -> String {
-	let body = body
-		.replace("[*]", "\n• ")
-		.replace("[/p]", "\n")
-		.replace("[/h1]", "\n")
-		.replace("[/h2]", "\n")
-		.replace("[/h3]", "\n")
-		.replace("[/list]", "\n")
-		.replace("[br]", "\n");
-	let lines = body
-		.lines()
-		.map(to_plain_text)
-		.filter(|s| !s.is_empty())
-		.collect::<Vec<_>>();
-	truncate(&lines.join("\n"), 1000)
-}
-
 pub(super) async fn fetch(owner: &str, name: &str, post: &str, key: &str) -> Option<Preview> {
 	let numeric = matches!(owner, "games" | "ogg") && name.bytes().all(|b| b.is_ascii_digit());
 	let (scope, clan) = if numeric {
@@ -136,7 +119,7 @@ pub(super) async fn fetch(owner: &str, name: &str, post: &str, key: &str) -> Opt
 	let source = game
 		.map(|game| game.name)
 		.or_else(|| (!numeric && owner != "gid").then(|| name.to_owned()));
-	let excerpt = excerpt(&item.body);
+	let excerpt = truncate(&to_paragraphs(&item.body), 1000);
 	let mut preview = Preview::new("Announcement", item.headline.trim(), &excerpt.replace('\n', " "), image);
 	let posted = item.posttime.filter(|&ts| ts > 0);
 	preview.details = Details::Announcement(Post {

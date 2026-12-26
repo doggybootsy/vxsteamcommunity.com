@@ -195,7 +195,7 @@ pub(super) async fn populate(preview: &mut Preview, id: &str, profile: &str, pag
 		preview.description = match (showcase, items.len()) {
 			(true, 1) => "Featured review",
 			(true, _) => "Featured reviews",
-			(false, _) => "Reviews of recently played games",
+			(false, _) => "Recently played games",
 		}
 		.to_owned();
 		preview.description_icon = None;

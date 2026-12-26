@@ -3,10 +3,12 @@
 use super::{Author, Details, Preview, Review, ReviewLink, app};
 use crate::{
 	community::html::{self, Page, first, selector},
+	community::hub,
 	text::{group_digits, html_text, truncate},
 };
 use futures_util::future::join_all;
 use scraper::{ElementRef, Html};
+use serde::Deserialize;
 
 fn vote(label: ElementRef<'_>) -> Option<bool> {
 	match html_text(label).to_ascii_lowercase().as_str() {
@@ -122,7 +124,11 @@ pub(super) async fn single(id: &str, profile: &str, appid: u32, key: &str) -> Op
 		Page::Missing => return None,
 		Page::Unavailable => {}
 	}
-	let page = super::super::review_page(&appid.to_string(), key, 100).await?;
+	#[derive(Deserialize)]
+	struct Feed {
+		reviews: Vec<Review>,
+	}
+	let page: Feed = hub::review_page(&appid.to_string(), key, 100).await?;
 	page.reviews.into_iter().find(|r| r.author.steamid == id)
 }
 

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width,initial-scale=1" />
+		<title>Embed preview · VXSteamCommunity</title>
+		<link rel="stylesheet" href="/preview.css" />
+		<script type="module" src="/preview.js"></script>
+	</head>
+	<body>
+		<header>
+			<div class="brand">
+				<svg width="30" height="24" viewBox="0 0 30 24" aria-hidden="true">
+					<path fill="#8dbfff" d="M0 3h5l4 11L16 3h5L10 21H6z" />
+					<path fill="#638bf9" d="M14 21 25 3h5L19 21zm6-6 3-4 6 10h-5z" />
+				</svg>
+				VXSteamCommunity
+			</div>
+			<span id="source"></span>
+		</header>
+		<main>
+			<h1>Embed preview</h1>
+			<form>
+				<label for="path" class="input">
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="m9 15 6-6m-5 0 4-4a4 4 0 1 1 6 6l-3 3m-3 1-4 4a4 4 0 1 1-6-6l3-3" />
+					</svg>
+					<input
+						id="path"
+						type="text"
+						aria-label="Steam Community URL or path"
+						placeholder="Paste a Steam Community URL or path"
+						autocomplete="off"
+						spellcheck="false"
+						required
+					/>
+				</label>
+				<button id="load" type="submit">Preview</button>
+			</form>
+			<nav aria-label="Examples">
+				<a href="#/sharedfiles/filedetails/?id=850498968">Artwork</a>
+				<a href="#/sharedfiles/filedetails/?id=2009463077">Workshop</a>
+				<a href="#/sharedfiles/filedetails/?id=2976991916">Video</a>
+				<a href="#/market/listings/730/G18FD0320B8043003?appid=730&amp;detail=8564351696217783986"
+					>Market</a
+				>
+				<a href="#/id/doggybootsy/inventory">Inventory</a>
+				<a href="#/app/730">Game hub</a>
+			</nav>
+			<div class="tools">
+				<div role="group" aria-label="Preview width">
+					<button id="desktop" aria-pressed="true" title="Desktop width" aria-label="Desktop">
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<rect x="2" y="4" width="20" height="14" rx="2" />
+							<path d="M12 18v3m-4 0h8" />
+						</svg>
+					</button>
+					<button id="mobile" aria-pressed="false" title="Mobile width" aria-label="Mobile">
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<rect x="6" y="2" width="12" height="20" rx="2" />
+							<path d="M11 19h2" />
+						</svg>
+					</button>
+				</div>
+				<span id="limits"></span>
+				<button id="toggle" aria-pressed="false" disabled>JSON</button>
+			</div>
+			<div id="canvas">
+				<div id="status" role="status">Loading preview…</div>
+				<div id="stage"></div>
+				<pre id="json" hidden></pre>
+			</div>
+			<footer>
+				Local simulation of Discord’s layout. Fonts, Markdown and media sizing may differ in the
+				client.
+			</footer>
+		</main>
+		<template id="external">
+			<svg viewBox="0 0 16 16" aria-hidden="true">
+				<path d="M9 2h5v5m0-5L7 9m-1-6H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3" />
+			</svg>
+		</template>
+	</body>
+</html>

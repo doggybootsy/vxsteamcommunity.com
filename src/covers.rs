@@ -1,47 +1,87 @@
-//! Steam game icons and recent activity thumbnails.
+//! Generated images live under /@/. Profile activity grids share Steam's
+//! asset catalog with game icons. YouTube posters use a separate source.
 pub mod icon;
-use crate::{http, profile::Game, steam};
+pub mod youtube;
+
+use crate::{http, profile::Game, steam, thumbnail::decode};
 use futures_util::{StreamExt, stream};
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+	ImageEncoder, RgbaImage,
+	codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use serde::Deserialize;
 use serde_json::json;
-use std::io::Cursor;
-use worker::{Cache, Context, Response, Result, Url};
+use std::fmt::Write;
+use worker::{Cache, Context, Response, Result, Url, url::Position};
 
-const MAX_GAMES: usize = 9;
+const PREFIX: &str = "/@/covers/";
+pub(crate) const MAX_GAMES: usize = 9;
 // Leave 300 ms of the route's three seconds to compose and encode the PNG.
 const DOWNLOAD_MS: u64 = 2_700;
 const SIZE: u32 = 204;
 const GAP: u32 = 6;
 
-pub fn thumbnail(origin: &str, games: &[Game]) -> Option<String> {
-	let mut ids = Vec::new();
+pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
+	let path = url.path();
+	if path.starts_with(icon::PREFIX) {
+		return icon::serve(url, context).await;
+	}
+	if path.starts_with(youtube::PREFIX) {
+		return youtube::serve(url, context).await;
+	}
+	if path.starts_with(PREFIX) {
+		return match http::within(3_000, serve_grid(url, context)).await {
+			Ok(response) => response,
+			Err(_) => Response::error("Steam artwork unavailable", 504),
+		};
+	}
+	Response::error("Route not found or not supported anymore", 404)
+}
 
+pub fn legacy_path(path: &str) -> Option<String> {
+	if let Some(list) = path.strip_prefix("/covers/") {
+		let destination = format!("{PREFIX}{list}");
+		parse_ids(&destination)?;
+		return Some(destination);
+	}
+	icon::legacy_path(path)
+}
+
+pub fn thumbnail(origin: &str, games: &[Game]) -> Option<String> {
+	let mut ids = Vec::with_capacity(MAX_GAMES);
 	for game in games {
 		if !ids.contains(&game.appid) {
 			ids.push(game.appid);
 		}
-
 		if ids.len() == MAX_GAMES {
 			break;
 		}
 	}
 
-	if ids.is_empty() {
+	let (first, rest) = ids.split_first()?;
+	let mut url = format!("{origin}{PREFIX}{first}");
+	for id in rest {
+		write!(url, ",{id}").unwrap();
+	}
+	url.push_str(".png");
+	Some(url)
+}
+
+fn app_id(token: &str) -> Option<u32> {
+	// Use a single spelling per app in the cache. Rust also accepts +1 and 01.
+	if token.starts_with(['+', '0']) {
 		return None;
 	}
-
-	let list = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-	Some(format!("{origin}/covers/{list}.png"))
+	token.parse().ok()
 }
 
 fn parse_ids(path: &str) -> Option<Vec<u32>> {
-	let list = path.strip_prefix("/covers/")?.strip_suffix(".png")?;
-	let mut ids = Vec::new();
+	let list = path.strip_prefix(PREFIX)?.strip_suffix(".png")?;
+	let mut ids = Vec::with_capacity(MAX_GAMES);
 
 	for token in list.split(',') {
-		let id = token.parse::<u32>().ok()?;
-		if id == 0 || token != id.to_string() || ids.contains(&id) || ids.len() == MAX_GAMES {
+		let id = app_id(token)?;
+		if ids.contains(&id) || ids.len() == MAX_GAMES {
 			return None;
 		}
 
@@ -111,18 +151,10 @@ async fn load_tile(url: String) -> Option<RgbaImage> {
 	let response = http::image(&url, 86400).await.ok()?;
 	let bytes = http::bytes_limited(response, 1024 * 1024).await.ok()?;
 
-	let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-
-	let mut limits = Limits::default();
-	limits.max_image_width = Some(2048);
-	limits.max_image_height = Some(2048);
-	limits.max_alloc = Some(24 * 1024 * 1024);
-	reader.limits(limits);
-
 	// Keep only small tiles between downloads, even for a nine-game profile.
-	let image = reader.decode().ok()?;
+	let image = decode(&bytes, None, (2048, 2048), 24 * 1024 * 1024)?;
 	let tile = image.thumbnail(SIZE, SIZE * 3 / 2);
-	Some(tile.to_rgba8())
+	Some(tile.into_rgba8())
 }
 
 // Titles tend to be high-contrast lettering near either edge of a portrait cover.
@@ -207,16 +239,16 @@ fn compose(tiles: &[RgbaImage]) -> Option<RgbaImage> {
 	Some(grid)
 }
 
-pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
+async fn serve_grid(url: &Url, context: &Context) -> Result<Response> {
 	let Some(ids) = parse_ids(url.path()) else {
 		return Response::error("Invalid cover IDs", 400);
 	};
 
-	let key = format!("{}{}", url.origin().ascii_serialization(), url.path());
+	let key = &url[..Position::AfterPath];
 	let cache = Cache::default();
-	let mut slots = vec![None; ids.len()];
+	let mut slots = Vec::new();
 	let collect = async {
-		if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
+		if let Ok(Some(hit)) = cache.get(key, false).await {
 			return Some(Ok(hit));
 		}
 		let Some(urls) = cover_urls(&ids).await else {
@@ -224,6 +256,7 @@ pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
 		};
 
 		// Retain finished tiles in activity order even if an earlier image stalls.
+		slots.resize_with(urls.len(), || None);
 		let mut downloads = stream::iter(urls.into_iter().enumerate())
 			.map(|(index, url)| async move { (index, load_tile(url).await) })
 			.buffer_unordered(4);
@@ -245,19 +278,30 @@ pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
 	};
 
 	let ttl = if tiles.len() == ids.len() { 86400 } else { 300 };
-	cached_png(grid, cache, key, context, ttl)
+	cached_png(grid, cache, key.to_owned(), context, ttl)
 }
 
 fn cached_png(image: RgbaImage, cache: Cache, key: String, context: &Context, ttl: u32) -> Result<Response> {
-	let mut bytes = Cursor::new(Vec::new());
-	image
-		.write_to(&mut bytes, ImageFormat::Png)
+	let mut bytes = Vec::new();
+	// A fixed filter skips the adaptive encoder's trials on every row.
+	PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Paeth)
+		.write_image(&image, image.width(), image.height(), image::ExtendedColorType::Rgba8)
 		.map_err(|err| worker::Error::RustError(err.to_string()))?;
+	cached_image(bytes, "image/png", cache, key, context, ttl)
+}
 
+fn cached_image(
+	bytes: Vec<u8>,
+	mime: &str,
+	cache: Cache,
+	key: String,
+	context: &Context,
+	ttl: u32,
+) -> Result<Response> {
 	let mut response = Response::builder()
-		.with_header("Content-Type", "image/png")?
+		.with_header("Content-Type", mime)?
 		.with_header("Cache-Control", &format!("public, max-age={ttl}"))?
-		.fixed(bytes.into_inner());
+		.fixed(bytes);
 
 	if let Ok(copy) = response.cloned() {
 		context.wait_until(async move {
@@ -272,6 +316,14 @@ fn cached_png(image: RgbaImage, cache: Cache, key: String, context: &Context, tt
 mod tests {
 	use super::*;
 	use image::Rgba;
+
+	#[test]
+	fn cover_keys_require_canonical_distinct_app_ids() {
+		assert_eq!(parse_ids("/@/covers/1,730.png"), Some(vec![1, 730]));
+		for list in ["", "0", "+1", "1,02", "1,1", "4294967296", "1,2,3,4,5,6,7,8,9,10"] {
+			assert!(parse_ids(&format!("{PREFIX}{list}.png")).is_none(), "{list}");
+		}
+	}
 
 	#[test]
 	fn grids_preserve_order_and_center_partial_rows() {

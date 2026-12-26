@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
 import { fetchWorker, redPixel } from "./worker";
 
-const covers = "https://example.com/covers/";
+const covers = "https://example.com/@/covers/";
 
 function wait(ms: number): Promise<void> {
 	return new Promise((resolve) => {

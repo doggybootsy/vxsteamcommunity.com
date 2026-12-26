@@ -1,16 +1,15 @@
-//! Public profile sections and game reviews.
+//! Public profile sections and individual reviews.
 mod reviews;
-use super::{App, Details, Preview, app, files::populate_files};
+use super::{App, Details, Preview, app, files::populate_files, top_rows};
 use crate::{
-	emojis, http, profile,
+	covers, emojis, http, profile,
 	routes::UserPage,
 	steam,
-	text::{group_digits, to_plain_text, truncate},
+	text::{group_digits, to_paragraphs},
 };
 use futures_util::future::join;
 pub use reviews::ReviewLink;
 use serde::Deserialize;
-use serde_json::json;
 
 pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str, deadline: http::Deadline) -> Option<Preview> {
 	let player = steam::get_player(id, key).await.ok()?;
@@ -27,14 +26,13 @@ pub(super) async fn fetch(id: &str, page: UserPage<'_>, key: &str, deadline: htt
 	};
 
 	let title = match page {
-		UserPage::Files { .. } => format!("{}’s {section}", player.personaname),
-		UserPage::RecentGames => format!("{} :: Recent Games", player.personaname),
-		UserPage::Badge { .. } => format!("{} :: Badge", player.personaname),
-		UserPage::GameCards { .. } => format!("{} :: Game Cards", player.personaname),
-		_ => format!("{} :: {section}", player.personaname),
+		UserPage::RecentGames => "Recent games",
+		UserPage::Badge { .. } => "Badge",
+		UserPage::GameCards { .. } => "Game cards",
+		_ => section,
 	};
 	let restriction = player.restriction();
-	let mut preview = Preview::new(section, &title, "", player.avatarfull);
+	let mut preview = Preview::new(section, title, "", player.avatarfull).with_owner(&player.personaname);
 
 	if let Some(message) = restriction {
 		preview.description = message.to_owned();
@@ -100,33 +98,32 @@ fn populate_games(preview: &mut Preview, library: profile::Library) {
 	let most_played = minutes.is_some() && games.iter().any(|g| g.playtime_forever.is_some_and(|m| m > 0));
 	if most_played {
 		games.retain(|game| game.playtime_forever != Some(0));
-		games.sort_by_key(|game| std::cmp::Reverse(game.playtime_forever));
-	} else {
-		games.sort_by(|a, b| a.name.cmp(&b.name));
 	}
+	let games = ranked_games(games, most_played);
 	preview.details = Details::Library { games, most_played };
 }
 
-#[derive(Deserialize)]
-struct Reviews {
-	query_summary: Option<Summary>,
-	#[serde(default)]
-	reviews: Vec<Review>,
-}
-
-#[derive(Deserialize)]
-struct Summary {
-	total_reviews: u64,
-	total_positive: u64,
-	#[serde(deserialize_with = "crate::text::steam_text")]
-	review_score_desc: String,
-}
-
-impl Summary {
-	fn percent_positive(&self) -> Option<f64> {
-		(self.total_reviews > 0 && self.total_positive <= self.total_reviews)
-			.then(|| (100.0 * self.total_positive as f64 / self.total_reviews as f64).round())
+fn ranked_games(mut games: Vec<profile::Game>, most_played: bool) -> Vec<profile::Game> {
+	let compare = |a: &profile::Game, b: &profile::Game| {
+		if most_played {
+			b.playtime_forever.cmp(&a.playtime_forever)
+		} else {
+			a.name.cmp(&b.name)
+		}
+	};
+	// The text shows three games. The cover mosaic uses up to nine distinct
+	// app IDs, so only repeated IDs can require looking further down the list.
+	let best = top_rows(&games, covers::MAX_GAMES, |a, b| compare(a, b).is_lt());
+	if games.len() > best.len()
+		&& best
+			.iter()
+			.enumerate()
+			.any(|(i, game)| best[..i].iter().any(|other| other.appid == game.appid))
+	{
+		games.sort_by(compare);
+		return games;
 	}
+	best.into_iter().cloned().collect()
 }
 
 #[derive(Deserialize)]
@@ -145,65 +142,6 @@ struct Author {
 	playtime_at_review: Option<u64>,
 }
 
-// A single cacheable page per game. GetAppReviews does not support an author filter.
-// https://partner.steamgames.com/doc/webapi/IUserReviewsService
-async fn review_page(appid: &str, key: &str, num_per_page: u32) -> Option<Reviews> {
-	let input = json!({
-		"appid": appid.parse::<u32>().ok()?,
-		"languages": ["all"], "filter": 1, "purchase_type": 1, "num_per_page": num_per_page,
-	});
-
-	steam::unified("IUserReviewsService/GetAppReviews/v1", input, key)
-		.await
-		.ok()
-}
-
-pub(super) async fn hub_rating(appid: &str, key: &str) -> Option<String> {
-	let summary = review_page(appid, key, 1).await?.query_summary?;
-	let percent = summary.percent_positive()?;
-	let count = profile::count_label(summary.total_reviews, "review");
-	Some(format!("{} • {percent:.0}% positive across {count}", truncate(&summary.review_score_desc, 80)))
-}
-
-pub(super) async fn app_reviews(appid: &str, key: &str) -> Option<Preview> {
-	let (game, page) = join(app(appid), review_page(appid, key, 100)).await;
-	let game = game.or_else(|| {
-		page.as_ref()?
-			.query_summary
-			.as_ref()?
-			.percent_positive()
-			.map(|_| App::unnamed(appid))
-	})?;
-	let title = format!("{} :: Reviews", game.name);
-	let mut preview = Preview::new("Reviews", &title, &game.short_description, game.header_image);
-
-	let Some(page) = page else {
-		return Some(preview);
-	};
-
-	if let Some(summary) = page.query_summary {
-		if summary.total_reviews == 0 && summary.total_positive == 0 && page.reviews.is_empty() {
-			preview.description = "No reviews yet".to_owned();
-			return Some(preview);
-		}
-		let Some(percent) = summary.percent_positive() else { return Some(preview) };
-		let total = summary.total_reviews;
-		let count = profile::count_label(total, "review");
-		let rating = truncate(&summary.review_score_desc, 80);
-		preview.description = format!("{rating} • {percent}% positive • {count}");
-		preview.details = Details::Reviews {
-			game: truncate(&game.name, 160),
-			rating,
-			total,
-			percent,
-			recent: page.reviews.len(),
-			recent_positive: page.reviews.iter().filter(|review| review.voted_up).count(),
-		};
-	}
-
-	Some(preview)
-}
-
 fn verdict(voted_up: bool) -> &'static str {
 	if voted_up { "Recommended" } else { "Not recommended" }
 }
@@ -219,11 +157,12 @@ async fn review(id: &str, player: steam::Player, appid: &str, key: &str) -> Opti
 
 	let (game, matching) = join(app(appid), matching_review).await;
 	let game = game.or_else(|| matching.as_ref().map(|_| App::unnamed(appid)))?;
-	let title = format!("{} :: Review for {}", player.personaname, game.name);
+	let card = |description: &str| {
+		Preview::new("Review", &game.name, description, game.header_image).with_owner(&player.personaname)
+	};
 
 	let Some(review) = matching else {
-		let fallback = Preview::new("Review", &title, "Read the review on Steam", game.header_image);
-		return Some(fallback.with_icon(emojis::LINK));
+		return Some(card("Read the review on Steam").with_icon(emojis::LINK));
 	};
 
 	let verdict = verdict(review.voted_up);
@@ -237,12 +176,33 @@ async fn review(id: &str, player: steam::Player, appid: &str, key: &str) -> Opti
 		stats.push(format!("{} found helpful", group_digits(review.votes_up)));
 	}
 
-	let text = to_plain_text(&review.review);
+	let text = to_paragraphs(&review.review);
 	let mut summary = vec![verdict.to_owned()];
 	summary.extend(stats.iter().cloned());
 	let description = format!("{}\n{text}", summary.join(" • "));
 
-	let mut preview = Preview::new("Review", &title, description.trim_end(), game.header_image);
+	let mut preview = card(description.trim_end());
 	preview.details = Details::Review { verdict, stats, text };
 	Some(preview)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn repeated_top_games_still_fill_the_cover_mosaic() {
+		let games = [1, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+			.into_iter()
+			.map(|appid| profile::Game {
+				appid,
+				name: format!("Game {appid}"),
+				playtime_forever: Some(10 - appid),
+				playtime_2weeks: 0,
+			})
+			.collect();
+		let games = ranked_games(games, true);
+		let url = covers::thumbnail("https://example.com", &games).unwrap();
+		assert!(url.ends_with("/1,2,3,4,5,6,7,8,9.png"));
+	}
 }

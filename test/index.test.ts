@@ -1,8 +1,10 @@
+import { env } from "cloudflare:workers";
 import { expect, it, vi } from "vite-plus/test";
 import {
 	OPEN,
 	fetchWorker,
 	componentPayload,
+	expectHeading,
 	mockCommunity,
 	mockProfile,
 	preview,
@@ -14,8 +16,8 @@ import emojiIds from "../src/emoji-ids.json";
 
 const emojis: Record<string, string> = emojiIds;
 function inlineEmoji(name: string) {
-	const id = emojis[`i_${name}`];
-	return id ? `<:i_${name}:${id}> ` : "";
+	const key = emojis[`i_${name}`] ? `i_${name}` : name;
+	return emojis[key] ? `<:${key}:${emojis[key]}> ` : "";
 }
 
 const ITEM_URL = "https://example.com/sharedfiles/filedetails/?id=123";
@@ -63,10 +65,8 @@ it("serves the homepage", async () => {
 	expect(html).toContain('href="/privacy"');
 });
 
-it("serves public files directly without rendering Markdown or contacting Steam", async () => {
-	const fetch = vi.fn();
-	vi.stubGlobal("fetch", fetch);
-	const manifest = await fetchWorker("https://example.com/public/privacy/info");
+it("serves the privacy manifest and raw Markdown from the asset root", async () => {
+	const manifest = await env.ASSETS.fetch("https://example.com/privacy/info");
 	expect(manifest.status).toBe(200);
 	const { latest: date, policies } = await manifest.json<{
 		latest: string;
@@ -75,20 +75,27 @@ it("serves public files directly without rendering Markdown or contacting Steam"
 	expect(date).toBe("2026-24-12");
 	expect(policies).toContain(date);
 
-	const policy = await fetchWorker("https://example.com/public/privacy/" + date + ".md?v=1");
+	const policy = await env.ASSETS.fetch("https://example.com/privacy/" + date + ".md?v=1");
 	expect(policy.status).toBe(200);
 	expect(await policy.text()).toContain("## Test section");
-	expect(fetch).not.toHaveBeenCalled();
+
+	const archived = await env.ASSETS.fetch("https://example.com/privacy/2026-23-12.md");
+	expect(archived.status).toBe(200);
+	expect(await archived.text()).toContain("## Archived policy");
 });
 
-it.each(["/public/missing.txt", "/public/src/lib.rs"])(
-	"returns a local 404 for %s",
-	async (path) => {
-		const response = await fetchWorker("https://example.com" + path);
-		expect(response.status).toBe(404);
-		expect(response.headers.has("location")).toBe(false);
-	},
-);
+it.each([
+	"/public",
+	"/public/",
+	"/public/privacy/info",
+	"/public/privacy/2026-24-12.md?v=1",
+	"/public/missing.txt",
+	"/public/src/lib.rs",
+])("uses the normal Steam redirect for %s", async (path) => {
+	const response = await fetchWorker("https://example.com" + path);
+	expect(response.status).toBe(302);
+	expect(response.headers.get("location")).toBe("https://steamcommunity.com" + path);
+});
 
 it.each(["/privacy", "/privacy/"])("serves %s locally without contacting Steam", async (path) => {
 	const fetch = vi.fn();
@@ -102,6 +109,8 @@ it.each(["/privacy", "/privacy/"])("serves %s locally without contacting Steam",
 	expect(html).toContain("<h2>Test section</h2>");
 	expect(html).toContain("<li><strong>Bold</strong></li>");
 	expect(html).toContain('<a href="/">Home</a>');
+	expect(html).toContain('<a href="/privacy/2026-23-12.md">December 23, 2026</a>');
+	expect(html).not.toContain('href="/privacy/2026-24-12.md"');
 	expect(html).not.toContain("{{content}}");
 	expect(fetch).not.toHaveBeenCalled();
 });
@@ -137,7 +146,7 @@ it("renders a link preview page for workshop items", async () => {
 	const { components } = JSON.parse(payload?.[1] ?? "").component;
 	const heading: string = components[0].content;
 	expect(heading.split("\n")[1]).toBe(
-		"by [doggy](https://steamcommunity.com/id/doggy/) for **Garry's Mod**",
+		`-# ${inlineEmoji("red_tools")}Workshop item by [doggy](https://steamcommunity.com/id/doggy/) for **Garry's Mod**`,
 	);
 	expect(components[1].content).toBe(
 		`-# ${inlineEmoji("red_userplus")}1.2M subscribers • ${inlineEmoji("red_heart")}1.5K favorites • ${inlineEmoji("red_thumbsup")}95% positive`,
@@ -265,31 +274,32 @@ it("shows a public profile's bio, animated avatar, badges and three most played 
 	expect(heading).toBe(
 		[
 			`## 🇩🇪 [Ven](${profile})`,
-			"-# Vendicated",
-			`${inlineEmoji("red_trophy")}Level 30 • ${inlineEmoji("red_medal")}2 badges • ${inlineEmoji("red_gridsquare")}4 games`,
-			`-# ${inlineEmoji("red_clock")}1,003h played • ${inlineEmoji("red_friends")}1 friend`,
+			`-# ${inlineEmoji("red_user")}Vendicated`,
+			`-# ${inlineEmoji("red_trophy")}Level 30 • ${inlineEmoji("red_medal")}2 badges • ${inlineEmoji("red_friends")}1 friend`,
+			`-# ${inlineEmoji("red_gridsquare")}4 games • ${inlineEmoji("red_clock")}1,003h played`,
 		].join("\n"),
 	);
 	expect(html).not.toMatch(/Online|not-displayed/);
 	expect(card.components[1].content).toBe(String.raw`> Hello \*Steam\*`);
 	expect(html).not.toContain("Featured badge");
 	const activity = card.components[3];
-	expect(activity.accessory.media.url).toBe("https://example.com/covers/3,2,4,1.png");
+	expect(activity.accessory.media.url).toBe("https://example.com/@/covers/3,2,4,1.png");
 	expect(activity.accessory).not.toHaveProperty("description");
 	expect(activity.components[0].content).toContain(
 		[
-			"**Recent Activity** – 3h40m • 4 games",
+			"**Recent activity**",
+			"-# Last two weeks • 3h 40m • 4 games",
 			"[First](https://store.steampowered.com/app/3/) — 2h 15m · 1,000h total",
 			"[Second](https://store.steampowered.com/app/2/) — 1h",
 			"[Third](https://store.steampowered.com/app/4/) — 20m",
 		].join("\n"),
 	);
 	expect(html).not.toContain("Fourth");
-	expect(card.components[5].content).toContain(
-		`${inlineEmoji("red_calendar")}Member since <t:1700000000:R>`,
+	expect(card.components[4].type).toBe(12);
+	expect(card.components[4].items[0].media.url).toContain("/items/730/background.jpg");
+	expect(card.components[6].content).toContain(
+		`${inlineEmoji("red_calendar")}Member since <t:1700000000:D>`,
 	);
-	expect(card.components[6].type).toBe(12);
-	expect(card.components[6].items[0].media.url).toContain("/items/730/background.jpg");
 	expect(card.components[7].type).toBe(1);
 	expect(card.components[7].components[0].emoji).toEqual(
 		emojis.red_steam ? { name: "red_steam", id: emojis.red_steam } : { name: "🔗" },
@@ -320,6 +330,21 @@ it("renders identical previews for every Steam presence state", async () => {
 	expect(pages[0]).not.toMatch(/Online|Offline|Away|Busy|Snooze|Looking to/);
 });
 
+it("samples the public avatar even when an old link specifies a color", async () => {
+	const avatar = "https://avatars.steamstatic.com/ven.jpg";
+	const calls = mockProfile(
+		{ personaname: "Ven", profileurl: profile, communityvisibilitystate: 3, avatarfull: avatar },
+		(url) => (url.href === avatar ? redPixel() : new Response(null, { status: 403 })),
+	);
+	const response = await fetchWorker("http://localhost/profiles/765/?tint=mint");
+	const html = await response.text();
+	const payload = componentPayload(html);
+	expect(JSON.parse(payload).component.accent_color).toBe(0xff_70_75);
+	expect(payload).toContain(avatar);
+	expect(html).not.toContain("tint=");
+	expect(calls.map((url) => url.href)).toContain(avatar);
+});
+
 it("skips public details for private accounts", async () => {
 	const calls = mockProfile({
 		personaname: "Ven",
@@ -332,7 +357,7 @@ it("skips public details for private accounts", async () => {
 	const html = await (await fetchWorker("https://example.com/profiles/765/")).text();
 	expect(calls).toHaveLength(1);
 	expect(JSON.parse(componentPayload(html)).component.components[0].content).toContain(
-		`${inlineEmoji("sky_lock")}Private profile`,
+		`-# ${inlineEmoji("sky_lock")}Private profile`,
 	);
 	expect(html).not.toMatch(/Hidden game|Member since|Offline|myworkshopfiles/);
 	expect(JSON.parse(componentPayload(html)).component.components[1].components).toHaveLength(1);
@@ -350,7 +375,7 @@ it("keeps the profile when optional API calls fail", async () => {
 	expect(calls).toHaveLength(8);
 	expect(JSON.parse(componentPayload(html)).component.accent_color).toBe(0x66_c0_f4);
 	expect(html).toContain("Playing **Portal 2**");
-	expect(html).not.toMatch(/Recent Activity|Level 0|0 badges/);
+	expect(html).not.toMatch(/Recent activity|Level 0|0 badges/);
 });
 
 it("omits unavailable friend and playtime totals without losing public counts", async () => {
@@ -362,7 +387,7 @@ it("omits unavailable friend and playtime totals without losing public counts", 
 	});
 	const html = await (await fetchWorker(preview)).text();
 	expect(html).toContain("2 games");
-	expect(html).not.toMatch(/42m|0m played|friends|Recent Activity/);
+	expect(html).not.toMatch(/42m|0m played|friends|Recent activity/);
 });
 
 it("fits the Discord payload budget even after escaping long Markdown text", async () => {
@@ -447,7 +472,7 @@ it("preserves literal punctuation in shared artwork titles and creator links", a
 		await fetchWorker("https://example.com/sharedfiles/filedetails/?id=850498968&a")
 	).text();
 	const payload = componentPayload(html);
-	const heading = JSON.parse(payload).component.components[0].content;
+	const heading = JSON.parse(payload).component.components[0].components[0].content;
 	expect(heading).toContain(
 		"## [Hey. Welcome to the tea <3](https://steamcommunity.com/sharedfiles/filedetails/?id=850498968)",
 	);
@@ -476,18 +501,18 @@ it("supports the Workshop alias and displays shared screenshots without subscrib
 	);
 	expect(html).toContain('<meta property="og:title" content="Screenshot">');
 	expect(html).toContain('<meta name="twitter:data2" content="1,234">');
-	expect(JSON.parse(componentPayload(html)).component.components[1].content).toContain(
-		`${inlineEmoji("red_camera")}Screenshot • ${inlineEmoji("red_eye")}1.2K views`,
-	);
+	const header = JSON.parse(componentPayload(html)).component.components[0];
+	expect(header.accessory.media.url).toBe("https://example.com/@/game-icons/4000.png");
+	expect(header.components[0].content).toContain(`-# ${inlineEmoji("red_camera")}Screenshot by `);
+	expect(header.components[1].content).toContain(`${inlineEmoji("red_eye")}1.2K views`);
 	expect(html).not.toContain("subscribers");
 	expect(html).not.toContain("Changelog");
 });
 
 it.each([
-	["app/730/images/", "red_paintpalette", "Artwork"],
-	["app/730/discussions/", "red_forum", "Discussions"],
-	["app/730/discussions/0/42/", "sky_chat", "Discussion"],
-	["profiles/765/friends/", "sky_friends", "Friends"],
+	["app/730/images/", "red_paintpalette", "Counter-Strike 2"],
+	["app/730/discussions/", "red_forum", "Counter-Strike 2"],
+	["app/730/discussions/0/42/", "sky_chat", "Discussion in A & B"],
 	["market/search?q=hat&appid=730", "red_magnifyingglass", "Search results for hat"],
 	[
 		"market/listings/730/AK-47%20%7C%20Redline%20%28Field-Tested%29",
@@ -499,6 +524,20 @@ it.each([
 	const html = await (await fetchWorker("https://example.com/" + path)).text();
 	const card = JSON.parse(componentPayload(html)).component;
 	expect(JSON.stringify(card)).toContain(inlineEmoji(key) + label);
+});
+
+it("shows the friends icon next to the count when the list is public", async () => {
+	mockProfile({ personaname: "Ven", profileurl: profile, communityvisibilitystate: 3 }, () =>
+		Response.json({ friendslist: { friends: [] } }),
+	);
+	const html = await (await fetchWorker(preview + "friends/")).text();
+	expectHeading(componentPayload(html), "Ven’s Friends", inlineEmoji("sky_friends") + "0 friends");
+});
+
+it("omits the subtitle when Steam withholds the friend count", async () => {
+	mockCommunity();
+	const html = await (await fetchWorker(preview + "friends/")).text();
+	expectHeading(componentPayload(html), "Ven’s Friends");
 });
 
 it("keeps profile actions clean with duplicate slashes, a query and an anchor", async () => {
@@ -552,25 +591,25 @@ it.each([
 	["app/730/?tracking=1", "Counter-Strike 2", "A &amp; B"],
 	[
 		"app/730/reviews/",
-		"Counter-Strike 2 :: Reviews",
+		"Reviews for Counter-Strike 2",
 		"Very Positive • 83% positive • 1,000 reviews",
 	],
-	["id/Vendicated/recommended/", "Ven :: Reviews", "Browse reviews on Steam"],
-	["profiles/765/reviews/", "Ven :: Reviews", "Browse reviews on Steam"],
-	["workshop/browse/?appid=730", "Counter-Strike 2 :: Workshop", "No public items found"],
+	["id/Vendicated/recommended/", "Ven’s Reviews", "Browse reviews on Steam"],
+	["profiles/765/reviews/", "Ven’s Reviews", "Browse reviews on Steam"],
+	["workshop/browse/?appid=730", "Workshop for Counter-Strike 2", "No public items found"],
 	[
 		"id/Vendicated/recommended/730/",
-		"Ven :: Review for Counter-Strike 2",
+		"Ven’s review of Counter-Strike 2",
 		"Read the review on Steam",
 	],
 	[
 		"profiles/765/inventory/",
-		"Ven :: Inventory",
+		"Ven’s Inventory",
 		"Steam Community inventory is private or unavailable",
 	],
-	["app/730/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
-	["groups/test/discussions/0/42/", "Topic :: A &amp; B", "by Ven\nFirst post"],
-	["discussions/forum/0/42/", "Topic :: Steam", "by Ven\nFirst post"],
+	["app/730/discussions/0/42/", "Topic in A &amp; B", "by Ven\nFirst post"],
+	["groups/test/discussions/0/42/", "Topic in A &amp; B", "by Ven\nFirst post"],
+	["discussions/forum/0/42/", "Topic in Steam", "by Ven\nFirst post"],
 	["groups/test/", "A &amp; B", "Public group • 1,234 members"],
 	["groups/steamworks/announcements/detail/42", "Event", "Event details"],
 	[
@@ -580,7 +619,7 @@ it.each([
 	],
 	[
 		"market/search?q=red%20hat&appid=730",
-		"Counter-Strike 2 :: Community Market",
+		"Community Market for Counter-Strike 2",
 		"Search results for red hat\nSteam is rate limiting Market requests. Try again later.",
 	],
 ])("previews %s through Steam APIs", async (path, title, description) => {
@@ -638,6 +677,8 @@ it.each([
 	"profiles/765/badges/0/",
 	"profiles/765/inventory/?appid=%2B730",
 	"app/730/unknown",
+	"covers/730,0.png",
+	"game-icons/620/invalid.png",
 	"/example.net/",
 ])("redirects %s without making a Steam request", async (path) => {
 	const fetch = vi.fn();
@@ -646,6 +687,38 @@ it.each([
 	expect(response.status).toBe(302);
 	expect(response.headers.get("location")).toBe("https://steamcommunity.com/" + path);
 	expect(fetch).not.toHaveBeenCalled();
+});
+
+const legacyImages = [
+	["covers/730,620.png", "covers/730,620.png"],
+	["game-icons/620.png", "game-icons/620.png"],
+	["game-icons/620/25a5a16b2423bf7487ac5340b5b0948cef48c5f8.png", "game-icons/620.png"],
+];
+const imageCutoff = Date.parse("2027-01-09T21:30:00Z");
+
+it.each(legacyImages)("redirects %s only until the legacy image cutoff", async (old, current) => {
+	const fetch = vi.fn();
+	vi.stubGlobal("fetch", fetch);
+	const url = `https://example.com/${old}?v=2&name=a%2Bb%20c`;
+	vi.useFakeTimers({ toFake: ["Date"], now: imageCutoff - 1 });
+	try {
+		const redirect = await fetchWorker(url);
+		expect(redirect.status).toBe(307);
+		expect(redirect.headers.get("location")).toBe(
+			`https://example.com/@/${current}?v=2&name=a%2Bb%20c`,
+		);
+		expect(redirect.headers.get("cache-control")).toBe("no-store");
+
+		for (const now of [imageCutoff, imageCutoff + 86_400_000]) {
+			vi.setSystemTime(now);
+			const expired = await fetchWorker(url);
+			expect(expired.status).toBe(410);
+			expect(expired.headers.has("location")).toBe(false);
+		}
+		expect(fetch).not.toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 it.each([
@@ -684,6 +757,18 @@ it.each([
 	expect(await response.text()).not.toContain("steam://");
 });
 
+it.each(["/@", "/@/", "/@/unknown", "/@/app/730"])(
+	"returns a local 404 for unsupported VX paths like %s",
+	async (path) => {
+		const fetch = vi.fn();
+		vi.stubGlobal("fetch", fetch);
+		const response = await fetchWorker("https://example.com" + path);
+		expect(response.status).toBe(404);
+		expect(response.headers.has("location")).toBe(false);
+		expect(fetch).not.toHaveBeenCalled();
+	},
+);
+
 it.each([preview, "https://example.com/profiles/765/"])(
 	"uses the top nine covers by default for %s",
 	async (page) => {
@@ -706,7 +791,7 @@ it.each([preview, "https://example.com/profiles/765/"])(
 		const activity = async () => componentPayload(await (await fetchWorker(page)).text());
 		const row = JSON.parse(await activity()).component.components[2];
 		expect(row.accessory.media.url).toBe(
-			"https://example.com/covers/620,42,70,2,10,8,52,730,440.png",
+			"https://example.com/@/covers/620,42,70,2,10,8,52,730,440.png",
 		);
 		expect(row.components[0].content).toContain("10 games");
 		expect(row.components[0].content).toContain(
@@ -715,7 +800,7 @@ it.each([preview, "https://example.com/profiles/765/"])(
 		expect(row.components[0].content).not.toContain("Game 3");
 		ids.splice(0, 9);
 		const single = JSON.parse(await activity()).component.components[2];
-		expect(single.accessory.media.url).toBe("https://example.com/covers/999.png");
+		expect(single.accessory.media.url).toBe("https://example.com/@/covers/999.png");
 		expect(single.components[0].content).toContain("40m • 1 game");
 	},
 );
@@ -725,7 +810,7 @@ it.each(["", "0", "01", "2,2", "1,,2", "1,2,3,4,5,6,7,8,9,10", "4294967296", "no
 	async (ids) => {
 		const fetch = vi.fn();
 		vi.stubGlobal("fetch", fetch);
-		expect((await fetchWorker("https://example.com/covers/" + ids + ".png")).status).toBe(400);
+		expect((await fetchWorker("https://example.com/@/covers/" + ids + ".png")).status).toBe(400);
 		expect(fetch).not.toHaveBeenCalled();
 	},
 );
@@ -751,7 +836,7 @@ it("builds a PNG from public Steam cover assets and skips missing artwork", asyn
 		}
 		return url.pathname.includes("/44/") ? new Response("broken") : redPixel();
 	});
-	const response = await fetchWorker("https://example.com/covers/33,22,44,55.png");
+	const response = await fetchWorker("https://example.com/@/covers/33,22,44,55.png");
 	expect(response.status).toBe(200);
 	expect(response.headers.get("content-type")).toBe("image/png");
 	expect(response.headers.get("cache-control")).toContain("max-age=300");

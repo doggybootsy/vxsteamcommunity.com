@@ -1,5 +1,17 @@
 import { expect, it } from "vite-plus/test";
-import { OPEN, fetchWorker, componentPayload, mockCommunity } from "./worker";
+import { OPEN, fetchWorker, componentPayload, expectHeading, mockCommunity } from "./worker";
+
+it("keeps the game, overall score and a single recent review distinct without a rating label", async () => {
+	mockCommunity({
+		reviewRating: "",
+		reviewers: [{ author: { steamid: "1" }, review: "Good", voted_up: true }],
+	});
+	const html = await (await fetchWorker("https://example.com/app/730/reviews/")).text();
+	const payload = componentPayload(html);
+	expectHeading(payload, "Reviews", "Counter-Strike 2");
+	expect(payload).toContain("### Overall");
+	expect(payload).toContain("Latest review • **100%** positive");
+});
 
 it("separates the full game rating from the sample of latest reviews", async () => {
 	mockCommunity({
@@ -40,7 +52,9 @@ it("matches only the requested review author and strips BBCode", async () => {
 		languages: ["all"],
 	});
 	expect(html).toContain("Not recommended • 1h 5m at review time • 15 found helpful");
-	expect(JSON.parse(componentPayload(html)).component.components[1].content).toBe("> Try again");
+	const payload = componentPayload(html);
+	expectHeading(payload, "Counter-Strike 2", "Review by Ven");
+	expect(JSON.parse(payload).component.components[1].content).toBe("> Try again");
 	expect(html).not.toMatch(/wrong author|\[b\]/);
 });
 
@@ -70,7 +84,7 @@ it.each(["profiles/765/reviews/", "id/Vendicated/recommended/"])(
 		});
 		expect(requests.some((r) => r.pathname.includes("GetRecentlyPlayedGames"))).toBe(false);
 		const payload = componentPayload(html);
-		expect(payload).toContain("Featured review");
+		expectHeading(payload, "Ven’s Reviews", "Featured review");
 		expect(payload).toContain(
 			"[Counter-Strike 2](https://steamcommunity.com/profiles/765/recommended/730/)",
 		);
@@ -97,7 +111,7 @@ it("batches a bounded sample of recently played games and filters hidden or unre
 	expect(queries).toHaveLength(1);
 	expect(JSON.parse(queries[0].searchParams.get("input_json") ?? "").requests).toHaveLength(10);
 	const payload = componentPayload(html);
-	expect(payload).toContain("Reviews of recently played games");
+	expect(payload).toContain("Recently played games");
 	expect(payload).toContain("[Game 5](https://steamcommunity.com/profiles/765/recommended/5/)");
 	expect(payload).toContain("Not recommended");
 	expect(payload).toContain("Needs work");
@@ -163,7 +177,7 @@ it.each(["id/Vendicated/recommended/", "profiles/765/reviews/"])(
 		).toBe(true);
 		expect(requests.some((r) => r.pathname.includes("GetRecentlyPlayedGames"))).toBe(false);
 		const payload = componentPayload(html);
-		expect(payload).toContain("1,200 reviews • Page 2");
+		expectHeading(payload, "Ven’s Reviews", "1,200 reviews • Page 2");
 		expect(payload).toContain(
 			"[Counter-Strike 2](https://steamcommunity.com/profiles/765/recommended/730/)",
 		);
