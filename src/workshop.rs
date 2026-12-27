@@ -1,9 +1,11 @@
 //! Fetch the public file first. Only then may we look up the creator and artwork.
+pub mod card;
+
 use crate::{
 	color::{Tint, fallback_tint},
 	covers, http,
 	steam::{self, Player, WorkshopItem},
-	thumbnail::{self, Thumbnail, original_workshop_image, workshop_image},
+	thumbnail::{self, CacheStatus, Thumbnail, original_workshop_image, workshop_image},
 	video::Video,
 };
 use futures_util::future::{join_all, join3};
@@ -18,9 +20,8 @@ pub struct File<'a> {
 	pub item: WorkshopItem,
 	pub creator: Player,
 	pub video: Option<Video>,
-	pub thumbnail: Option<Thumbnail>,
+	pub artwork: Artwork,
 	pub gallery: Vec<GalleryImage>,
-	pub tint: Tint,
 }
 
 impl File<'_> {
@@ -34,35 +35,41 @@ impl File<'_> {
 pub async fn fetch<'a>(id: &'a str, key: &str, url: &Url, json: bool) -> Result<File<'a>, steam::Error> {
 	let item = steam::get_workshop_item(id, key).await?;
 	let video = Video::from_item(&item);
-	let (creator, (thumbnail, tint), gallery) =
-		join3(steam::creator(&item.creator, key), preview(&item, id, url, video.as_ref()), gallery(&item, json))
-			.await;
-	Ok(File { id, item, creator, video, thumbnail, gallery, tint })
+	let creator = steam::creator(&item.creator, key);
+	let artwork = preview(&item, id, url, video.as_ref());
+	let (creator, artwork, gallery) = join3(creator, artwork, gallery(&item, json)).await;
+	Ok(File { id, item, creator, video, artwork, gallery })
 }
 
-async fn preview(
-	item: &WorkshopItem,
-	item_id: &str,
-	page_url: &Url,
-	video: Option<&Video>,
-) -> (Option<Thumbnail>, Tint) {
+pub struct Artwork {
+	pub primary: Option<String>,
+	pub thumbnail: Option<Thumbnail>,
+	pub tint: Tint,
+	pub cache: CacheStatus,
+}
+
+async fn preview(item: &WorkshopItem, item_id: &str, page: &Url, video: Option<&Video>) -> Artwork {
 	if let Some(Video::YouTube { id }) = video
-		&& let Some(tint) = covers::youtube::prepare(page_url, id).await
+		&& let Some((tint, cache)) = covers::youtube::prepare(page, id).await
 	{
-		return (None, tint);
+		let primary = Some(covers::youtube::url(page, id, tint));
+		return Artwork { primary, thumbnail: None, tint, cache };
 	}
-	let thumbnail = match preview_url(item) {
-		Some(url) => thumbnail::fetch(url).await,
-		None => None,
+
+	// Keep the original URL even if decoding fails. For YouTube the Steam
+	// preview supplies only a fallback color, never the cover URL.
+	let mut primary = preview_url(item);
+	let thumbnail = thumbnail::fetch(primary.as_deref()).await;
+	let cache = thumbnail.as_ref().map(|image| image.cache).unwrap_or_default();
+	let sampled = thumbnail.as_ref().and_then(|image| image.tint);
+	let tint = if let Some(Video::YouTube { id }) = video {
+		let tint = sampled.unwrap_or_default();
+		primary = Some(covers::youtube::url(page, id, tint));
+		tint
+	} else {
+		sampled.unwrap_or_else(|| fallback_tint(&item.creator, item_id))
 	};
-	let tint = thumbnail
-		.as_ref()
-		.and_then(|image| image.tint)
-		.unwrap_or_else(|| match video {
-			Some(Video::YouTube { .. }) => Tint::default(),
-			_ => fallback_tint(&item.creator, item_id),
-		});
-	(thumbnail, tint)
+	Artwork { primary, thumbnail, tint, cache }
 }
 
 pub struct GalleryImage {
@@ -91,7 +98,7 @@ fn is_artwork_or_screenshot(item: &WorkshopItem) -> bool {
 
 /// For artwork and screenshots the preview is the main content. Use a
 /// single original image, falling back to the first trusted gallery image.
-pub fn preview_url(item: &WorkshopItem) -> Option<String> {
+fn preview_url(item: &WorkshopItem) -> Option<String> {
 	if !is_artwork_or_screenshot(item) {
 		return workshop_image(&item.preview_url, None);
 	}

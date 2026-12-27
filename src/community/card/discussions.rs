@@ -1,9 +1,9 @@
 use super::{illustrated_text, push_row, quote, row, text_display, title_link};
+use crate::component::Component;
 use crate::{
 	community::discussions::{Post, Thread},
 	text::{escape_markdown, group_digits, truncate},
 };
-use serde_json::Value;
 
 fn avatar(post: &Post) -> Option<&str> {
 	let image = post.author.as_ref()?.avatarfull.as_deref()?;
@@ -48,7 +48,13 @@ fn byline(post: &Post, linked: bool) -> String {
 	}
 }
 
-pub(super) fn topic(parts: &mut Vec<Value>, mut heading: String, image: Option<&str>, post: &Post, length: usize) {
+pub(super) fn topic(
+	parts: &mut Vec<Component>,
+	mut heading: String,
+	image: Option<&str>,
+	post: &Post,
+	length: usize,
+) {
 	let author = byline(post, true);
 	if !author.is_empty() {
 		heading += &format!("\n-# {author}");
@@ -69,7 +75,7 @@ pub(super) fn topic(parts: &mut Vec<Value>, mut heading: String, image: Option<&
 	}
 }
 
-pub(super) fn rows(parts: &mut Vec<Value>, items: &[Thread], length: usize) {
+pub(super) fn rows(parts: &mut Vec<Component>, items: &[Thread], length: usize) {
 	if length == 0 {
 		return;
 	}

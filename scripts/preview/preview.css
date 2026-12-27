@@ -191,6 +191,32 @@ nav a[aria-current="true"] {
 	font-size: 13px;
 	color: #cedcfc;
 }
+#diagnostics {
+	margin-top: 12px;
+	font-size: 13px;
+}
+#diagnostics summary {
+	cursor: pointer;
+	width: fit-content;
+	color: #9bc0ff;
+}
+#metrics {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+	gap: 16px;
+	padding: 16px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 10px;
+}
+#metrics dt {
+	color: var(--muted);
+	font-size: 12px;
+}
+#metrics dd {
+	font-variant-numeric: tabular-nums;
+	margin: 4px 0 0;
+}
 footer {
 	margin-top: 14px;
 	text-align: center;

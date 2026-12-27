@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
+. ./scripts/timing.sh
 
+start_timer
 version=0.9.0
 tools="${CARGO_TARGET_DIR:-target}/tools"
 builder="$tools/bin/worker-build"
@@ -13,10 +15,13 @@ if [ ! -x "$builder" ] || [ "$("$builder" --version)" != "$version" ]; then
 		CARGO_PROFILE_DEV_DEBUG=0 cargo install --locked -q worker-build --version "=$version" \
 			--debug --bin worker-build --root "$tools"
 	)
+	report_time "Installing worker-build $version"
 else
-	echo "Using cached worker-build $version"
+	report_time "Checking cached worker-build $version"
 fi
 
-"$builder" --release . --locked
+start_timer
+bun --no-env-file scripts/compile.js "$builder" "$@"
 # The Vite plugin loads .wasm imports as WebAssembly modules.
 perl -pi -e 's/import source /import /' build/index.js
+report_time "Worker build including bindings"

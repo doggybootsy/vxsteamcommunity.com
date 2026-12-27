@@ -1,11 +1,11 @@
 use super::{push_row, row};
+use crate::component::Component;
 use crate::{
 	community::achievements::Achievement,
 	text::{escape_markdown, truncate},
 };
-use serde_json::Value;
 
-pub(super) fn rows(parts: &mut Vec<Value>, items: &[Achievement], length: usize) {
+pub(super) fn rows(parts: &mut Vec<Component>, items: &[Achievement], length: usize) {
 	if length == 0 {
 		return;
 	}

@@ -35,7 +35,7 @@ pub async fn serve(url: &Url, context: &Context) -> Result<Response> {
 			Err(_) => Response::error("Steam artwork unavailable", 504),
 		};
 	}
-	Response::error("Route not found or not supported anymore", 404)
+	crate::html::error("Page not found", 404)
 }
 
 pub fn legacy_path(path: &str) -> Option<String> {

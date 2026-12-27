@@ -2,6 +2,7 @@
 use crate::{
 	color::Tint,
 	http, thumbnail,
+	thumbnail::CacheStatus,
 	video::{Video, youtube_id},
 };
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
@@ -163,7 +164,7 @@ async fn sampled(cache: &Cache, key: &str) -> Option<(Tint, Response)> {
 	Some((Tint::from_hex(&hex)?, hit))
 }
 
-pub async fn prepare(page: &Url, id: &str) -> Option<Tint> {
+pub async fn prepare(page: &Url, id: &str) -> Option<(Tint, CacheStatus)> {
 	let key = sampled_key(page, id);
 	let cache = Cache::default();
 	let lookup = async {
@@ -175,6 +176,11 @@ pub async fn prepare(page: &Url, id: &str) -> Option<Tint> {
 		Some((tint, Some(image.into_rgb8())))
 	};
 	let (tint, image) = http::within(1000, lookup).await.ok()??;
+	let status = if image.is_some() {
+		CacheStatus::Miss
+	} else {
+		CacheStatus::Hit
+	};
 	if let Some(image) = image
 		&& let Some(jpeg) = compose(image, tint)
 	{
@@ -190,7 +196,7 @@ pub async fn prepare(page: &Url, id: &str) -> Option<Tint> {
 		// the sampled color even if this edge is slow or cannot cache it.
 		let _ = http::within(150, store).await;
 	}
-	Some(tint)
+	Some((tint, status))
 }
 
 pub(super) async fn serve(request: &Url, context: &Context) -> Result<Response> {

@@ -26,7 +26,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
           echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
+          echo "restore_start=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Cache Rust dependencies and Worker tools
+        id: rust-cache
         uses: actions/cache@v6
         with:
           path: |
@@ -34,10 +36,22 @@ jobs:
             ~/.cargo/registry/index
             ~/.cache/worker-build
             target
+            !target/visual
           key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/worker.sh') }}
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
-      - run: bun install --frozen-lockfile
+      - name: Install JavaScript dependencies
+        run: |
+          echo "### Worker build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ${{ steps.rust-cache.outputs.cache-hit == 'true' && 'Exact Rust cache hit' || 'No exact Rust cache match' }}" >> "$GITHUB_STEP_SUMMARY"
+          . ./scripts/timing.sh
+          phase_start="${{ steps.rust.outputs.restore_start }}"
+          report_time "Rust cache restore step"
+          start_timer
+          bun install --frozen-lockfile
+          report_time "Bun dependency installation"
+      - name: Build and deploy script tests
+        run: bun run build:test
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build Worker and check formatting, lint and types
@@ -48,7 +62,29 @@ jobs:
         run: bun run vp test --run
       - name: Local preview tests
         run: bun run preview:test
+      - name: Check desktop and mobile layouts
+        id: visual
+        run: bun run preview:visual
+      - name: Save preview screenshots
+        if: always() && steps.visual.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-screenshots
+          path: target/visual/*.png
+          if-no-files-found: warn
       - name: Check Worker packaging and query redaction
         run: |
-          bun run cf build
+          sh scripts/package.sh
           node -e "require('node:assert/strict').equal(require('./.cloudflare/output/v1/workers/default/worker.config.json').observability.redactQueryString, true)"
+      - name: Report packaged Wasm size and rendering benchmarks
+        shell: bash
+        run: |
+          bytes=$(gzip -nc .cloudflare/output/v1/workers/default/bundle/assets/*.wasm | wc -c)
+          {
+            echo "Packaged Wasm uses **$bytes bytes** after gzip compression."
+            echo
+            echo "### Rendering with mocked Steam responses"
+            echo '```'
+            node scripts/bench/run.js
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

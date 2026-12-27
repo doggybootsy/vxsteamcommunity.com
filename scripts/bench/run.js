@@ -27,9 +27,11 @@ const runtime = new Miniflare({
 	],
 });
 
-async function batch(name, count) {
+async function batch(name, count, prime = false) {
 	const start = performance.now();
-	const response = await runtime.dispatchFetch(`https://bench/${name}?count=${count}`);
+	const response = await runtime.dispatchFetch(
+		`https://bench/${name}?count=${count}${prime ? "&prime" : ""}`,
+	);
 	const result = await response.text();
 	if (!response.ok) {
 		throw new Error(result);
@@ -45,15 +47,24 @@ try {
 		profile: 200,
 		games: 40,
 		reviews: 40,
+		public: 20,
+		"art-cold": 5,
+		"art-warm": 30,
+		"youtube-cold": 2,
+		"youtube-warm": 10,
 	})) {
-		await batch(name, Math.ceil(count / 2));
+		await batch(name, Math.ceil(count / 2), true);
 		const samples = [];
 		for (let i = 0; i < 5; i++) {
 			samples.push(await batch(name, count));
 		}
 		const median = samples.sort((a, b) => a - b)[2];
-		process.stdout.write(`${name.padEnd(10)} ${median.toFixed(3)} ms/request\n`);
+		process.stdout.write(`${name.padEnd(14)} ${median.toFixed(3)} ms/request\n`);
 	}
+	const stalled = await batch("stalled", 1);
+	process.stdout.write(
+		`stalled        ${stalled.toFixed(0)} ms (one public profile, simulated 1600 ms friends lookup)\n`,
+	);
 } finally {
 	await runtime.dispose();
 }

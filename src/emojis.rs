@@ -1,6 +1,6 @@
 //! Discord application emojis. Inline variants use the same name with an i_ prefix.
 use crate::color::Tint;
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{collections::HashMap, sync::LazyLock};
 
 static IDS: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
@@ -69,17 +69,23 @@ pub fn section_prefix(section: &str, tint: Tint) -> String {
 	symbol.prefix(tint)
 }
 
+#[derive(Serialize)]
+pub struct Emoji {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	id: Option<&'static str>,
+	name: &'static str,
+}
+
 impl Icon {
 	pub fn optional(self, tint: Option<Tint>) -> String {
 		tint.map(|t| self.prefix(t)).unwrap_or_default()
 	}
 
-	pub fn button(self, tint: Tint) -> Value {
+	pub fn button(self, tint: Tint) -> Emoji {
 		let name = format!("{}_{}", tint.name, self.key);
-
-		match IDS.get(name.as_str()) {
-			Some(id) => json!({ "name": name, "id": id }),
-			None => json!({ "name": self.fallback }),
+		match IDS.get_key_value(name.as_str()) {
+			Some((&name, &id)) => Emoji { name, id: Some(id) },
+			None => Emoji { name: self.fallback, id: None },
 		}
 	}
 

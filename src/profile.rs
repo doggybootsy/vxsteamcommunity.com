@@ -1,4 +1,6 @@
 //! Public profile data shared with the games, badges and friends pages.
+pub mod card;
+
 use crate::{
 	color::Tint,
 	emojis, http,
@@ -10,6 +12,10 @@ use futures_util::join;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+
+// Start this budget only after Steam confirms the profile is public.
+// Allow the full one-second avatar fetch, even on a cache miss.
+const DETAILS_MS: u64 = 1_200;
 
 #[derive(Deserialize)]
 pub struct Badges {
@@ -161,6 +167,8 @@ pub async fn friends(id: &str, key: &str) -> Option<Vec<Friend>> {
 pub struct Profile {
 	pub player: Player,
 	pub tint: Tint,
+	pub image_cache: thumbnail::CacheStatus,
+	pub partial: bool,
 	pub background: Option<String>,
 	pub level: Option<u32>,
 	pub badges: Option<usize>,
@@ -178,40 +186,52 @@ pub async fn fetch(id: &str, key: &str) -> Result<Profile, steam::Error> {
 		return Ok(profile);
 	}
 
-	let params = &[("key", key), ("steamid", id)];
-	let (activity, summary, tint, equipped, ..) = join!(
-		recent_games(id, key),
-		bio(id),
-		thumbnail::community_tint(profile.player.avatarfull.as_deref()),
-		request::<Equipped>("IPlayerService/GetProfileItemsEquipped/v1", params, 1800),
-		// Reduce large lists as soon as they arrive so they don't stay in
-		// memory while a slower request is still running.
-		async {
-			if let Some(data) = badges(id, key).await {
-				profile.level = data.player_level;
-				profile.badges = data.badges.map(|list| list.len());
-			}
-		},
-		async {
-			if let Some(data) = library(id, key, false).await {
-				profile.owned = Some(data.game_count);
-				profile.library_minutes = data.minutes();
-			}
-		},
-		async {
-			profile.friends = friends(id, key).await.map(|list| list.len());
-		},
-	);
-	profile.games = activity.unwrap_or_default();
-	profile.bio = summary;
-	profile.tint = tint;
+	// Save each result as it arrives. Dropping the join at the deadline
+	// aborts pending requests and keeps all completed fields.
+	let mut animated_avatar = None;
+	let details = async {
+		join!(
+			async {
+				profile.games = recent_games(id, key).await.unwrap_or_default();
+			},
+			async {
+				profile.bio = bio(id).await;
+			},
+			async {
+				let (tint, cache) = thumbnail::community_tint(profile.player.avatarfull.as_deref()).await;
+				profile.tint = tint.unwrap_or_default();
+				profile.image_cache = cache;
+			},
+			async {
+				let params = &[("key", key), ("steamid", id)];
+				let items = request::<Equipped>("IPlayerService/GetProfileItemsEquipped/v1", params, 1800).await;
+				if let Ok(items) = items {
+					profile.background = items.profile_background.and_then(Artwork::url);
+					animated_avatar = items.animated_avatar.and_then(Artwork::url);
+				}
+			},
+			async {
+				if let Some(data) = badges(id, key).await {
+					profile.level = data.player_level;
+					profile.badges = data.badges.map(|list| list.len());
+				}
+			},
+			async {
+				if let Some(data) = library(id, key, false).await {
+					profile.owned = Some(data.game_count);
+					profile.library_minutes = data.minutes();
+				}
+			},
+			async {
+				profile.friends = friends(id, key).await.map(|list| list.len());
+			},
+		);
+	};
+	profile.partial = http::within(DETAILS_MS, details).await.is_err();
 
-	if let Ok(items) = equipped {
-		profile.background = items.profile_background.and_then(Artwork::url);
-
-		if let Some(avatar) = items.animated_avatar.and_then(Artwork::url) {
-			profile.player.avatarfull = Some(avatar);
-		}
+	// Sample the original avatar even when Steam returns an animated one.
+	if let Some(avatar) = animated_avatar {
+		profile.player.avatarfull = Some(avatar);
 	}
 
 	Ok(profile)

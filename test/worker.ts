@@ -3,20 +3,32 @@ import { afterEach, beforeEach, expect, vi } from "vite-plus/test";
 
 export const OPEN = "https://example.com/open/";
 
-export async function fetchWorker(url: string): Promise<Response> {
+// Each test can mock different Steam data for the same game. Keep edge cache
+// behavior within a test, then discard the entries it created.
+const gamePages = new Set<string>();
+
+export async function fetchWorker(url: string, init: RequestInit = {}): Promise<Response> {
 	if (!exports.default) {
 		throw new Error("The Worker has no default export");
 	}
 
-	return exports.default.fetch(url, { redirect: "manual" });
+	const response = await exports.default.fetch(url, { ...init, redirect: "manual" });
+	if (response.headers.get("x-vx-cache") === "miss") {
+		gamePages.add(url + "?vx-page=1");
+	}
+	return response;
 }
 
 beforeEach(() => {
 	Object.assign(env, { STEAM_API_KEY: "test-key" });
 });
 
-afterEach(() => {
+afterEach(async () => {
 	vi.unstubAllGlobals();
+	for (const key of gamePages) {
+		await caches.default.delete(key);
+	}
+	gamePages.clear();
 });
 
 // Exercise workerd's actual timers across multiple subrequests. A single slow

@@ -1,4 +1,6 @@
 //! Previews from Steam's public Store, Community and Web APIs.
+pub mod card;
+
 pub(crate) mod achievements;
 pub(crate) mod announcement;
 pub(crate) mod badges;

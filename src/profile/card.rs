@@ -1,6 +1,7 @@
-use super::{
-	MEDIA_GALLERY, SEPARATOR, action_row, component_payload, heading, illustrated_text, link_button,
-	open_in_steam, quote, text_display,
+//! Discord layout for player profiles.
+use crate::component::{
+	Component, Payload, action_row, component_payload, gallery, heading, illustrated_text, link_button,
+	open_in_steam, quote, separator, text_display,
 };
 use crate::{
 	color::Tint,
@@ -8,9 +9,8 @@ use crate::{
 	profile::{Game, Profile, activity_heading, duration, lifetime},
 	text::{escape_markdown, title_link, truncate},
 };
-use serde_json::{Value, json};
 
-pub fn profile_payload(profile: &Profile, origin: &str, steam: &str) -> Option<String> {
+pub fn render(profile: &Profile, origin: &str, steam: &str) -> Option<Payload> {
 	// Keep tracking parameters out of the masked link and section buttons.
 	let url = steam.split('?').next().unwrap_or(steam);
 	// Try shorter bios and fewer games before omitting artwork and activity.
@@ -28,7 +28,7 @@ fn profile_container(
 	bio_limit: usize,
 	artwork: bool,
 	extra: Option<Tint>,
-) -> Vec<Value> {
+) -> Vec<Component> {
 	let tint = profile.tint;
 	let player = &profile.player;
 	let flag = profile.flag().map_or(String::new(), |flag| format!("{flag} "));
@@ -62,7 +62,7 @@ fn profile_container(
 	}
 
 	if !profile.games.is_empty() && game_limit > 0 {
-		components.push(json!({ "type": SEPARATOR }));
+		components.push(separator());
 
 		let thumbnail = crate::covers::thumbnail(origin, &profile.games);
 
@@ -70,14 +70,11 @@ fn profile_container(
 	}
 
 	if let Some(background) = profile.background.as_ref().filter(|_| artwork) {
-		components.push(json!({
-			"type": MEDIA_GALLERY,
-			"items": [{ "media": { "url": background }, "description": "Steam profile background" }]
-		}));
+		components.push(gallery([background.as_str()], Some("Steam profile background")));
 	}
 
 	if let Some(created) = profile.joined() {
-		components.push(json!({ "type": SEPARATOR }));
+		components.push(separator());
 		let calendar = emojis::CALENDAR.optional(extra);
 		components.push(text_display(format!("-# {calendar}Member since <t:{created}:D>")));
 	}
@@ -94,7 +91,7 @@ fn profile_container(
 	components
 }
 
-fn compact_activity(games: &[Game], limit: usize, thumbnail: Option<&str>, extra: Option<Tint>) -> Value {
+fn compact_activity(games: &[Game], limit: usize, thumbnail: Option<&str>, extra: Option<Tint>) -> Component {
 	let mut text = emojis::ACTIVITY.optional(extra) + &activity_heading(games);
 
 	for game in games.iter().take(limit) {

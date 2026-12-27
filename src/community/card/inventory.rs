@@ -1,8 +1,8 @@
 use super::{push_row, row, title_link};
+use crate::component::Component;
 use crate::{community::inventory::Item, text::escape_markdown};
-use serde_json::Value;
 
-pub(super) fn rows(parts: &mut Vec<Value>, items: &[Item], length: usize) {
+pub(super) fn rows(parts: &mut Vec<Component>, items: &[Item], length: usize) {
 	if length == 0 {
 		return;
 	}

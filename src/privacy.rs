@@ -1,7 +1,7 @@
 //! Render the latest policy from the same public files that serve the archives.
 use std::sync::LazyLock;
 
-use crate::{error_response, tinted_page};
+use crate::html;
 use regex::Regex;
 use serde::Deserialize;
 use worker::{Env, Response, Result, Url};
@@ -14,10 +14,14 @@ struct PrivacyPolicy {
 
 enum PrivacyPolicyVersion {
 	Latest,
-	Date(String)
+	Date(String),
 }
 
-async fn get_privacy_policy(version: PrivacyPolicyVersion, env: &Env, url: &Url) -> Result<Option<(String, String)>> {
+async fn get_privacy_policy(
+	version: PrivacyPolicyVersion,
+	env: &Env,
+	url: &Url,
+) -> Result<Option<(String, String)>> {
 	let assets = env.assets("ASSETS")?;
 	let latest_path = url.join("/privacy/info")?;
 	let mut manifest = assets.fetch(latest_path.as_str(), None).await?;
@@ -31,11 +35,11 @@ async fn get_privacy_policy(version: PrivacyPolicyVersion, env: &Env, url: &Url)
 
 	let (updated_at_str, privacy_policy_date) = match version {
 		PrivacyPolicyVersion::Latest => ("Last updated", &privacy_policy.latest),
-		PrivacyPolicyVersion::Date(date) => ("Created at", &date.to_owned())
+		PrivacyPolicyVersion::Date(date) => ("Created at", &date.to_owned()),
 	};
 
 	if !privacy_policy.policies.contains(privacy_policy_date) {
-		return Ok(None)
+		return Ok(None);
 	}
 
 	let Some(formatted_date) = format_policy_date(privacy_policy_date) else {
@@ -64,7 +68,7 @@ async fn get_privacy_policy(version: PrivacyPolicyVersion, env: &Env, url: &Url)
 			continue;
 		};
 
-		older_policies.push_str(&format!("- [{formatted}](/privacy/{date}.md)\n"));
+		older_policies.push_str(&format!("- [{formatted}](/privacy/{date})\n"));
 	}
 
 	let mut page = format!("# Privacy Policy\n\n**{updated_at_str} {formatted_date}**\n\n{markdown}\n");
@@ -77,7 +81,7 @@ async fn get_privacy_policy(version: PrivacyPolicyVersion, env: &Env, url: &Url)
 
 /// Turns a `YYYY-DD-MM` policy date into e.g. `December 24, 2026`
 fn format_policy_date(date: &str) -> Option<String> {
-	const MONTHS: [&str; 12] = [
+	static MONTHS: [&str; 12] = [
 		"January",
 		"February",
 		"March",
@@ -103,33 +107,20 @@ fn format_policy_date(date: &str) -> Option<String> {
 }
 
 pub async fn serve(env: &Env, url: &Url) -> Result<Response> {
-	static PRIVACY_POLICY_DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-		Regex::new(r"/privacy/(\d{4}-\d{2}-\d{2})").unwrap()
-	});
+	static PRIVACY_POLICY_DATE_REGEX: LazyLock<Regex> =
+		LazyLock::new(|| Regex::new(r"/privacy/(\d{4}-\d{2}-\d{2})").unwrap());
 
 	let privacy_policy_version = match PRIVACY_POLICY_DATE_REGEX.captures(url.path()).map(|x| x.get(1)) {
 		Some(Some(date)) => PrivacyPolicyVersion::Date(date.as_str().to_string()),
-		_ => PrivacyPolicyVersion::Latest
+		_ => PrivacyPolicyVersion::Latest,
 	};
-	
+
 	let Some((policy_date, markdown)) = get_privacy_policy(privacy_policy_version, env, url).await? else {
-		return error_response("Privacy policy unavailable", 503);
+		return html::error("Privacy policy unavailable", 503);
 	};
 
 	let mut content = String::new();
 	pulldown_cmark::html::push_html(&mut content, pulldown_cmark::Parser::new(&markdown));
 
-	let html = include_str!("html/privacy.html")
-		.replace("{{date}}", &policy_date)
-		.replace("{{content}}", &content);
-
-	let mut response = tinted_page(&html)?;
-	let headers = response.headers_mut();
-
-	headers.set(
-		"Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
-	)?;
-
-	Ok(response)
+	html::privacy(&policy_date, &content)
 }

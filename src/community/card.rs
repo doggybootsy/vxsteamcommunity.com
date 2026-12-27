@@ -1,3 +1,4 @@
+//! Discord layout for public Community pages.
 mod achievements;
 mod badges;
 mod discussions;
@@ -6,19 +7,18 @@ mod inventory;
 mod listing;
 mod market;
 
-use super::{
-	MEDIA_GALLERY, SEPARATOR, action_row, compact_count, component_payload, heading, illustrated_text,
-	open_in_steam, quote, text_display, title_link,
+use crate::component::{
+	Component, MAX_EXCERPT, Payload, action_row, compact_count, component_payload, gallery, heading,
+	illustrated_text, open_in_steam, quote, separator, text_display,
 };
 use crate::{
 	color::Tint,
 	community::{Context, Details, Preview, Submission},
 	emojis,
-	text::{escape_markdown, group_digits, truncate},
+	text::{escape_markdown, group_digits, title_link, truncate},
 };
-use serde_json::{Value, json};
 
-pub fn community_payload(preview: &Preview, origin: &str, steam: &str, tint: Tint) -> Option<String> {
+pub fn render(preview: &Preview, origin: &str, steam: &str, tint: Tint) -> Option<Payload> {
 	component_payload(tint, [1000, 750, 500, 250, 0], |length, extra| {
 		let mut components = details(preview, origin, tint, length, extra);
 		let open = open_in_steam(origin, tint, steam, extra.is_none());
@@ -39,12 +39,12 @@ fn row(title: &str, metadata: &str) -> String {
 	text
 }
 
-fn push_row(parts: &mut Vec<Value>, text: String, image: Option<&str>) {
-	parts.push(json!({ "type": SEPARATOR }));
+fn push_row(parts: &mut Vec<Component>, text: String, image: Option<&str>) {
+	parts.push(separator());
 	parts.push(illustrated_text(text, image));
 }
 
-fn submission_row(parts: &mut Vec<Value>, item: &Submission, length: usize, extra: Option<Tint>) {
+fn submission_row(parts: &mut Vec<Component>, item: &Submission, length: usize, extra: Option<Tint>) {
 	let title = title_link(&item.title, &item.url);
 	let mut stats = Vec::new();
 	if let Some(game) = &item.game {
@@ -65,13 +65,13 @@ fn submission_row(parts: &mut Vec<Value>, item: &Submission, length: usize, extr
 	push_row(parts, text, item.image.as_deref().filter(|_| length >= 500));
 }
 
-fn banner(parts: &mut Vec<Value>, image: Option<&str>) {
+fn banner(parts: &mut Vec<Component>, image: Option<&str>) {
 	if let Some(url) = image {
-		parts.push(json!({ "type": MEDIA_GALLERY, "items": [{ "media": { "url": url } }] }));
+		parts.push(gallery([url], None));
 	}
 }
 
-fn details(preview: &Preview, origin: &str, tint: Tint, length: usize, extra: Option<Tint>) -> Vec<Value> {
+fn details(preview: &Preview, origin: &str, tint: Tint, length: usize, extra: Option<Tint>) -> Vec<Component> {
 	let profile_section = matches!(preview.context, Some(Context::Owner(_)));
 	let section = match preview.description_icon {
 		Some(icon) if profile_section => icon.optional(extra),
@@ -83,7 +83,7 @@ fn details(preview: &Preview, origin: &str, tint: Tint, length: usize, extra: Op
 		.as_deref()
 		.filter(|url| length >= 500 || (length > 0 && url.len() <= 320));
 	let mut parts = Vec::new();
-	let excerpt_length = length.min(super::MAX_EXCERPT);
+	let excerpt_length = length.min(MAX_EXCERPT);
 
 	// Profile sections already name their owner in the heading.
 	let source = match &preview.context {
@@ -295,7 +295,7 @@ fn details(preview: &Preview, origin: &str, tint: Tint, length: usize, extra: Op
 			if *recent > 0 && (*recent as u64) < *total {
 				let rate = (100.0 * *recent_positive as f64 / *recent as f64).round();
 				let clock = emojis::ACTIVITY.optional(extra);
-				parts.push(json!({ "type": SEPARATOR }));
+				parts.push(separator());
 				let sample = if *recent == 1 {
 					"Latest review".to_owned()
 				} else {

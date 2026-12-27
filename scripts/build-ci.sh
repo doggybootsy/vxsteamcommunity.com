@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
+. ./scripts/timing.sh
 
+start_timer
 # Workers Builds restores Bun's cache. Keep the registry, compiled crates and
 # worker-build tools together there, separate from the user's Cargo home.
 cache="$(bun pm cache)/vxsteamcommunity-rust"
@@ -22,4 +24,5 @@ else
 fi
 
 rustc --version
+report_time "Rust toolchain setup"
 exec bun run build

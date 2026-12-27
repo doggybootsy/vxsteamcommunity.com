@@ -2,13 +2,14 @@
 use crate::{
 	color::Tint,
 	community::{Details, Preview},
-	component,
+	component::Payload,
+	html::{self, Meta},
 	profile::Profile,
-	text::{escape_html, group_digits, iso_date, push_escaped_html, to_plain_text, truncate},
+	text::{group_digits, iso_date, to_plain_text, truncate},
+	thumbnail::CacheStatus,
 	video::Video,
-	workshop::{self, File},
+	workshop::File,
 };
-use std::{borrow::Cow, fmt::Write};
 use worker::Url;
 
 const MAX_OG_DESCRIPTION_LENGTH: usize = 300;
@@ -19,44 +20,58 @@ pub struct Page<'a> {
 	pub url: &'a Url,
 	pub steam: Url,
 	pub json: bool,
+	pub cache_key: Option<String>,
 }
 
 pub enum Output {
 	Html(String),
-	Json(Option<String>),
+	Json { body: String, diagnostics: Option<String> },
+	TooLarge,
 }
 
 impl Page<'_> {
+	// Keep the exact inline JSON bytes. Only the local viewer gets diagnostics,
+	// in a separate header so they never count toward the embed budget.
+	fn json(&self, payload: Option<Payload>, cache: CacheStatus, partial: bool) -> Output {
+		let Some(payload) = payload else { return Output::TooLarge };
+		let local = matches!(self.url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+		let diagnostics = local.then(|| {
+			serde_json::json!({
+				"image": cache.label(),
+				"partial": partial,
+				"compact": payload.compact,
+				"icons": payload.icons,
+				"omittedImages": payload.omitted_images,
+				"omittedBlocks": payload.omitted_blocks,
+			})
+			.to_string()
+		});
+		Output::Json { body: payload.json, diagnostics }
+	}
+
 	pub fn workshop(&self, file: &File) -> Output {
-		let primary = match (&file.video, &file.thumbnail) {
-			(Some(Video::YouTube { id }), _) => {
-				Some(Cow::Owned(crate::covers::youtube::url(self.url, id, file.tint)))
-			}
-			(_, Some(image)) => Some(Cow::Borrowed(image.url.as_str())),
-			_ => workshop::preview_url(&file.item).map(Cow::Owned),
-		};
-		let primary = primary.as_deref();
+		let primary = file.artwork.primary.as_deref();
 		// A failed color sample should not hide the main artwork.
 		let visual = file.is_visual();
-		let image = primary.filter(|_| visual || file.thumbnail.is_some());
-		let payload = component::workshop_payload(
+		let image = primary.filter(|_| visual || file.artwork.thumbnail.is_some());
+		let payload = crate::workshop::card::render(
 			file,
 			&self.url.origin().ascii_serialization(),
 			self.steam.as_str(),
 			image,
 		);
 		if self.json {
-			return Output::Json(payload);
+			return self.json(payload, file.artwork.cache, false);
 		}
-		let meta = workshop_metadata(file, self.url.as_str(), primary);
-		html(&file.item.title, self.steam.as_str(), meta, payload)
+		let meta = workshop_metadata(file, self.url.as_str());
+		Output::Html(html::embed(&file.item.title, self.steam.as_str(), file.artwork.tint, meta, payload))
 	}
 
 	pub fn profile(&self, profile: &Profile) -> Output {
 		let payload =
-			component::profile_payload(profile, &self.url.origin().ascii_serialization(), self.steam.as_str());
+			crate::profile::card::render(profile, &self.url.origin().ascii_serialization(), self.steam.as_str());
 		if self.json {
-			return Output::Json(payload);
+			return self.json(payload, profile.image_cache, profile.partial);
 		}
 		let preview = Preview {
 			section: "Profile",
@@ -70,15 +85,15 @@ impl Page<'_> {
 		community_page(&preview, self.url.as_str(), payload, profile.tint, self.steam.as_str())
 	}
 
-	pub fn community(&self, preview: &Preview, tint: Tint) -> Output {
-		let payload = component::community_payload(
+	pub fn community(&self, preview: &Preview, tint: Tint, cache: CacheStatus) -> Output {
+		let payload = crate::community::card::render(
 			preview,
 			&self.url.origin().ascii_serialization(),
 			self.steam.as_str(),
 			tint,
 		);
 		if self.json {
-			return Output::Json(payload);
+			return self.json(payload, cache, false);
 		}
 		community_page(preview, self.url.as_str(), payload, tint, self.steam.as_str())
 	}
@@ -91,30 +106,7 @@ struct PreviewImage<'a> {
 	content_type: Option<&'a str>,
 }
 
-#[derive(Default)]
-struct Meta(String);
-
 impl Meta {
-	/// Open graph tags use "property", everything else uses "name". Tags without any content are left out
-	fn add(&mut self, key: &str, content: &str) {
-		if content.is_empty() {
-			return;
-		}
-
-		let attribute = if key.starts_with("og:") || key.starts_with("article:") {
-			"property"
-		} else {
-			"name"
-		};
-
-		if !self.0.is_empty() {
-			self.0.push_str("\n\t");
-		}
-		write!(self.0, r#"<meta {attribute}="{key}" content=""#).unwrap();
-		push_escaped_html(&mut self.0, content);
-		self.0.push_str("\">");
-	}
-
 	/// The og:image:* tags describe the og:image before them, so the order matters
 	fn add_image(&mut self, image: &PreviewImage, alt: &str) {
 		self.add("og:image", image.url);
@@ -132,14 +124,14 @@ impl Meta {
 	}
 }
 
-fn workshop_metadata(file: &File, page_url: &str, primary: Option<&str>) -> Meta {
-	let File { item, creator, gallery, tint, .. } = file;
-	let thumbnail = file.thumbnail.as_ref();
+fn workshop_metadata(file: &File, page_url: &str) -> Meta {
+	let File { item, creator, gallery, artwork, .. } = file;
+	let thumbnail = artwork.thumbnail.as_ref();
 	let description = truncate(&to_plain_text(&item.file_description), MAX_OG_DESCRIPTION_LENGTH);
 	let tags: Vec<_> = item.tags.iter().map(|tag| tag.name()).collect();
 
 	// Most sites only use the first image, so the item's own preview goes before the gallery
-	let preview = primary.map(|url| match file.video.as_ref() {
+	let preview = artwork.primary.as_deref().map(|url| match file.video.as_ref() {
 		Some(Video::YouTube { .. }) => PreviewImage { url, size: None, content_type: Some("image/jpeg") },
 		_ => PreviewImage {
 			url,
@@ -164,7 +156,6 @@ fn workshop_metadata(file: &File, page_url: &str, primary: Option<&str>) -> Meta
 	meta.add("description", &description);
 	meta.add("author", &creator.personaname);
 	meta.add("keywords", &tags.join(", "));
-	meta.add("theme-color", &format!("#{:06x}", tint.rgb));
 
 	meta.add(
 		"og:site_name",
@@ -263,7 +254,7 @@ fn community_metadata(preview: &Preview) -> (String, Option<&str>) {
 	(truncate(&description, MAX_OG_DESCRIPTION_LENGTH), image)
 }
 
-fn community_page(preview: &Preview, page_url: &str, payload: Option<String>, tint: Tint, steam: &str) -> Output {
+fn community_page(preview: &Preview, page_url: &str, payload: Option<Payload>, tint: Tint, steam: &str) -> Output {
 	let mut meta = Meta::default();
 	let kind = match preview.section {
 		"Profile" => "profile",
@@ -274,7 +265,6 @@ fn community_page(preview: &Preview, page_url: &str, payload: Option<String>, ti
 	let title = preview.metadata_title();
 	let (description, image) = community_metadata(preview);
 
-	meta.add("theme-color", &format!("#{:06x}", tint.rgb));
 	meta.add("description", &description);
 
 	meta.add("og:site_name", "Steam Community");
@@ -306,31 +296,5 @@ fn community_page(preview: &Preview, page_url: &str, payload: Option<String>, ti
 		meta.add("twitter:image:alt", &title);
 	}
 
-	html(&title, steam, meta, payload)
-}
-
-fn html(title: &str, steam_url: &str, meta: Meta, payload: Option<String>) -> Output {
-	let payload = payload
-		.map(|json| format!(r#"<script id="discord:component-embed" type="application/json">{json}</script>"#))
-		.unwrap_or_default();
-
-	Output::Html(format!(
-		r#"<!DOCTYPE html>
-<html lang="en" prefix="og: https://ogp.me/ns# article: https://ogp.me/ns/article#">
-<head>
-	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>{title}</title>
-	<meta http-equiv="refresh" content="0; url={steam_url}">
-	{meta}
-	{payload}
-</head>
-<body>
-	You should be automatically redirected. If you are not redirected, <a href="{steam_url}">click here</a>.
-</body>
-</html>"#,
-		title = escape_html(title),
-		steam_url = escape_html(steam_url),
-		meta = meta.0,
-	))
+	Output::Html(html::embed(&title, steam, tint, meta, payload))
 }

@@ -1,6 +1,6 @@
 use super::{heading, illustrated_text, push_row, row};
+use crate::component::Component;
 use crate::{community::listing::Stats, text::escape_markdown};
-use serde_json::Value;
 
 // Put the exterior beside the item type so it doesn't wrap halfway through
 // a title. Keep other parenthesized text and the original Open Graph title.
@@ -14,7 +14,7 @@ fn split_exterior(title: &str) -> (&str, Option<&str>) {
 	(title, None)
 }
 
-pub(super) fn details(section: &str, title: &str, image: Option<&str>, stats: &Stats) -> Vec<Value> {
+pub(super) fn details(section: &str, title: &str, image: Option<&str>, stats: &Stats) -> Vec<Component> {
 	let (name, exterior) = split_exterior(title);
 	let mut subtitle = format!("{section}{}", escape_markdown(&stats.game));
 	let mut attributes = Vec::new();

@@ -1,7 +1,12 @@
 //! Parse supported Steam links once for both previews and launch buttons.
 //! Keep the original query encoding for links that pass through to Steam.
 mod browse;
+mod urls;
+mod user;
+
 pub use browse::Browse;
+pub use urls::{compact_destination, normalize, take_json_format};
+pub use user::UserPage;
 use worker::Url;
 
 #[derive(Debug, PartialEq)]
@@ -30,21 +35,6 @@ pub enum Target<'a> {
 	Changelog { file: &'a str, page: u32 },
 	PopularFiles(Browse),
 	Market,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum UserPage<'a> {
-	Reviews { page: u32 },
-	Friends,
-	Games,
-	RecentGames,
-	Achievements(&'a str),
-	Inventory { appid: u32, contextid: u64, scoped: bool },
-	Badges,
-	Badge { badgeid: u32 },
-	GameCards { appid: u32, foil: bool },
-	Review(&'a str),
-	Files { section: FileSection, appid: u32, page: u32 },
 }
 
 // GetUserFiles and QueryFiles use EPublishedFileInfoMatchingFileType filters. These differ
@@ -94,23 +84,18 @@ pub fn classify(url: &Url) -> Option<Route<'_>> {
 		*segments.get_mut(count)? = segment;
 		count += 1;
 	}
-	let parameter = |name: &str| {
-		url.query_pairs()
-			.find(|(key, _)| key == name)
-			.map(|(_, v)| v.into_owned())
-	};
+	let query = |name| parameter(url, name);
 	let browse =
 		|appid, section| Browse::parse(url, appid, section).map(|query| Community(Target::PopularFiles(query)));
-	let page = || parameter("p").and_then(|p| positive_id(&p)).unwrap_or(1);
 
 	Some(match &segments[..count] {
-		["sharedfiles" | "workshop", "filedetails"] => File(parameter("id").filter(|v| numeric(v))?),
+		["sharedfiles" | "workshop", "filedetails"] => File(query("id").filter(|v| numeric(v))?),
 		["sharedfiles", "filedetails", "changelog", file] if numeric(file) => {
-			Community(Target::Changelog { file, page: page() })
+			Community(Target::Changelog { file, page: page_number(url) })
 		}
 
 		["workshop"] => browse(0, FileSection::Workshop)?,
-		["workshop", "browse"] => browse(positive_id(&parameter("appid")?)?, FileSection::Workshop)?,
+		["workshop", "browse"] => browse(positive_id(&query("appid")?)?, FileSection::Workshop)?,
 
 		["app", id] if numeric(id) => Community(Target::GameHub(id)),
 		["app", id, path] if numeric(id) => {
@@ -126,38 +111,8 @@ pub fn classify(url: &Url) -> Option<Route<'_>> {
 
 		["achievements", id] | ["stats", id, "achievements"] if numeric(id) => Community(Target::Achievements(id)),
 
-		[kind, name, rest @ ..] if (*kind == "id" && vanity(name)) || (*kind == "profiles" && numeric(name)) => {
-			let page = match rest {
-				[] if *kind == "id" => return Some(Profile(name)),
-				[] => return Some(Player(name)),
-				["recommended", app] if numeric(app) => UserPage::Review(app),
-				["recommended" | "reviews"] => UserPage::Reviews { page: page() },
-				["friends"] => UserPage::Friends,
-				["games"] if parameter("tab").as_deref() == Some("recent") => UserPage::RecentGames,
-				["games"] => UserPage::Games,
-				["stats", id]
-					if positive_id(id).is_some() && parameter("tab").as_deref() == Some("achievements") =>
-				{
-					UserPage::Achievements(id)
-				}
-				["inventory"] => inventory(parameter("appid"), parameter("contextid"))?,
-				["badges"] => UserPage::Badges,
-				["badges", badge] => UserPage::Badge { badgeid: positive_id(badge)? },
-				["gamecards", game] => {
-					let appid = positive_id(game)?;
-					let foil = match parameter("border").as_deref() {
-						None | Some("0") => false,
-						Some("1") => true,
-						_ => return None,
-					};
-					UserPage::GameCards { appid, foil }
-				}
-				[path] => files(url, path)?,
-				_ => return None,
-			};
-
-			Community(Target::UserSection { vanity: *kind == "id", user: name, page })
-		}
+		["id", name, rest @ ..] if vanity(name) => user::route(url, name, true, rest)?,
+		["profiles", id, rest @ ..] if numeric(id) => user::route(url, id, false, rest)?,
 
 		[owner, name] if group(owner, name) => Community(Target::Group(owner, name)),
 		[owner, name, "announcements"] if announcement_owner(owner, name) => {
@@ -192,15 +147,14 @@ pub fn classify(url: &Url) -> Option<Route<'_>> {
 		}
 
 		["market"] => Community(Target::Market),
-		["market", "search"] => Community(Target::MarketSearch(
-			parameter("appid").filter(|v| numeric(v)),
-			parameter("q").unwrap_or_default(),
-		)),
+		["market", "search"] => {
+			Community(Target::MarketSearch(query("appid").filter(|v| numeric(v)), query("q").unwrap_or_default()))
+		}
 		["market", "app", id] if numeric(id) => Community(Target::MarketApp(id)),
 		["market", "listings", appid, hash] if numeric(appid) && !hash.is_empty() => {
 			// Steam listing IDs exceed JavaScript's safe integer range. Preserve the decimal string.
-			let detail = parameter("detail")
-				.filter(|id| listing_id(id) && parameter("appid").as_deref().is_none_or(|app| app == *appid));
+			let detail = query("detail")
+				.filter(|id| listing_id(id) && query("appid").as_deref().is_none_or(|app| app == *appid));
 			Community(Target::Listing { appid, hash, detail })
 		}
 
@@ -224,51 +178,14 @@ impl Route<'_> {
 	}
 }
 
-fn files(url: &Url, path: &str) -> Option<UserPage<'static>> {
-	let mut appid = 0;
-	let mut page = 1;
-	let mut section = String::new();
-
-	for (name, value) in url.query_pairs() {
-		match name.as_ref() {
-			"appid" if !value.is_empty() => appid = value.parse().ok()?,
-			"section" if path == "myworkshopfiles" => section = value.into_owned(),
-			"p" => page = value.parse::<u32>().unwrap_or(1).max(1),
-			// Do not preview a user's uploads for other tabs such as subscriptions.
-			"browsefilter" if !value.is_empty() && value != "myfiles" => return None,
-			_ => {}
-		}
-	}
-
-	let section = if path == "myworkshopfiles" {
-		match section.as_str() {
-			"" | "items" => FileSection::Workshop,
-			"collections" => FileSection::Collection,
-			"guides" => FileSection::Guides,
-			_ => return None,
-		}
-	} else {
-		FileSection::media(path)?
-	};
-
-	Some(UserPage::Files { section, appid, page })
+fn page_number(url: &Url) -> u32 {
+	parameter(url, "p").and_then(|p| positive_id(&p)).unwrap_or(1)
 }
 
-// Browsers never send Steam's #appid_contextid fragment to the Worker.
-// Accept an explicit query and infer the context only for known inventories.
-fn inventory(appid: Option<String>, contextid: Option<String>) -> Option<UserPage<'static>> {
-	let scoped = appid.is_some() || contextid.is_some();
-	let appid = positive_id(appid.as_deref().unwrap_or("753"))?;
-	let contextid = match contextid {
-		Some(value) if numeric(&value) => value.parse::<u64>().ok().filter(|&id| id != 0)?,
-		Some(_) => return None,
-		None => match appid {
-			753 => 6,
-			730 | 440 | 570 | 252490 => 2,
-			_ => return None,
-		},
-	};
-	Some(UserPage::Inventory { appid, contextid, scoped })
+fn parameter(url: &Url, name: &str) -> Option<String> {
+	url.query_pairs()
+		.find(|(key, _)| key == name)
+		.map(|(_, value)| value.into_owned())
 }
 
 fn numeric(value: &str) -> bool {
@@ -296,100 +213,6 @@ pub(crate) fn vanity(value: &str) -> bool {
 		&& value
 			.bytes()
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Normalize the path without decoding escaped separators in market names or query values.
-pub fn normalize(mut url: Url) -> Url {
-	url.set_fragment(None);
-
-	if url.path().contains("//") {
-		let mut path = String::new();
-		for segment in url.path().split('/').filter(|part| !part.is_empty()) {
-			path.push('/');
-			path.push_str(segment);
-		}
-
-		if url.path().ends_with('/') {
-			path.push('/');
-		}
-
-		url.set_path(&path);
-	}
-
-	// Discard retired color settings on old links before building Steam URLs.
-	strip_query_fields(&mut url, |field| {
-		let key = field.split_once('=').map_or(field, |(key, _)| key);
-		let name = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
-		matches!(name.as_ref(), "tint" | "ytbg")
-	});
-
-	// A slash appended to a copied link can land after the numeric ID.
-	// Keep other fields byte-for-byte intact, including embedded URLs.
-	if let Some(query) = url.query().filter(|query| query.contains('/')) {
-		let fields = query.split('&').map(|field| {
-			let trimmed = field.trim_end_matches('/');
-			match trimmed.split_once('=') {
-				Some(("id" | "appid", value)) if numeric(value) => trimmed,
-				_ => field,
-			}
-		});
-		let query = fields.collect::<Vec<_>>().join("&");
-		url.set_query(Some(&query));
-	}
-
-	url
-}
-
-/// Strip the local debugging switch without re-encoding Steam's query or changing duplicate filters.
-pub fn take_json_format(url: &mut Url) -> bool {
-	strip_query_fields(url, |field| field == "format=json")
-}
-
-/// Remove VX-only fields while preserving Steam's original escaping and filter order.
-fn strip_query_fields(url: &mut Url, remove: impl Fn(&str) -> bool) -> bool {
-	let Some(query) = url.query().filter(|q| q.split('&').any(&remove)) else {
-		return false;
-	};
-
-	let query = query
-		.split('&')
-		.filter(|field| !remove(field))
-		.collect::<Vec<_>>()
-		.join("&");
-	url.set_query((!query.is_empty()).then_some(&query));
-	true
-}
-
-/// Keep route inputs in the launch button when a full URL exceeds Discord's
-/// payload budget. The browser redirect still carries the complete query.
-pub fn compact_destination(destination: &str) -> String {
-	let source = Url::parse(destination).expect("Steam Community URL");
-	let mut target = source.clone();
-	target.set_query(None);
-
-	let path = source.path().trim_end_matches('/');
-	for (name, value) in source.query_pairs() {
-		let keep = match name.as_ref() {
-			"id" | "appid" | "p" => numeric(&value),
-			"contextid" => path.ends_with("/inventory") && numeric(&value),
-			"detail" => path.starts_with("/market/listings/") && listing_id(&value),
-			"tab" => {
-				(path.ends_with("/games") && value == "recent")
-					|| (path.contains("/stats/") && value == "achievements")
-			}
-			"border" => path.contains("/gamecards/") && value == "1",
-			"q" => path == "/market/search",
-			"section" | "browsefilter" if path.ends_with("/myworkshopfiles") => true,
-			_ if path.starts_with("/workshop") || path.starts_with("/app/") => browse::is_filter(&name),
-			_ => false,
-		};
-
-		if keep {
-			target.query_pairs_mut().append_pair(&name, &value);
-		}
-	}
-
-	target.into()
 }
 
 #[cfg(test)]

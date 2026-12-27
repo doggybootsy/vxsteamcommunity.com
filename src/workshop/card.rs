@@ -1,6 +1,7 @@
-use super::{
-	BUTTON, LINK_BUTTON, MAX_COMPONENTS, MAX_EXCERPT, MEDIA_GALLERY, SECTION, THUMBNAIL, action_row,
-	compact_count, component_payload, heading, link_button, open_in_steam, separator, text_display,
+//! Discord layout for Workshop files and media.
+use crate::component::{
+	Button, Component, MAX_COMPONENTS, MAX_EXCERPT, Payload, action_row, compact_count, component_payload,
+	gallery, heading, large_separator, link_button, open_in_steam, section, text_display,
 };
 use crate::{
 	color::Tint,
@@ -11,13 +12,12 @@ use crate::{
 	workshop::{File, MAX_GALLERY_ITEMS},
 };
 use regex::Regex;
-use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 static HORIZONTAL_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[hr\]").unwrap());
 const FULL_LENGTH: usize = 1000;
 
-pub fn workshop_payload(file: &File, origin: &str, steam: &str, image: Option<&str>) -> Option<String> {
+pub fn render(file: &File, origin: &str, steam: &str, image: Option<&str>) -> Option<Payload> {
 	let card = Card::new(file, origin, steam, image);
 	let source = &file.item.file_description;
 	let has_sections = HORIZONTAL_RULE.is_match(source);
@@ -26,8 +26,9 @@ pub fn workshop_payload(file: &File, origin: &str, steam: &str, image: Option<&s
 	// separators cost too much, preserve the breaks as blank lines.
 	if has_sections {
 		let sections = format_sections(source);
-		let full =
-			component_payload(file.tint, [FULL_LENGTH], |length, extra| card.components(&sections, length, extra));
+		let full = component_payload(file.artwork.tint, [FULL_LENGTH], |length, extra| {
+			card.components(&sections, length, extra)
+		});
 		if full.is_some() {
 			return full;
 		}
@@ -40,11 +41,13 @@ pub fn workshop_payload(file: &File, origin: &str, steam: &str, image: Option<&s
 		format_workshop_text(source)
 	};
 	let lengths = [FULL_LENGTH, 750, 500, 250, 120, 0];
-	component_payload(file.tint, lengths, |length, extra| {
+	let mut payload = component_payload(file.artwork.tint, lengths, |length, extra| {
 		let limit = if has_sections { length } else { length.min(MAX_EXCERPT) };
 		let excerpt = truncate(&text, limit);
 		card.components(&[excerpt], length, extra)
-	})
+	})?;
+	payload.compact |= has_sections;
+	Some(payload)
 }
 
 fn format_sections(source: &str) -> Vec<String> {
@@ -87,21 +90,21 @@ impl<'a> Card<'a> {
 		Self { file, origin, steam, image, title, byline }
 	}
 
-	fn components(&self, sections: &[String], length: usize, extra: Option<Tint>) -> Vec<Value> {
+	fn components(&self, sections: &[String], length: usize, extra: Option<Tint>) -> Vec<Component> {
 		let mut parts = Vec::new();
 		self.header(&mut parts, length, extra);
 		for section in sections.iter().filter(|text| !text.is_empty()) {
-			parts.extend([separator(), text_display(section.clone())]);
+			parts.extend([large_separator(), text_display(section.clone())]);
 		}
 		self.media(&mut parts, length);
 		if let Some(footer) = footer(&self.file.item, extra) {
-			parts.extend([separator(), footer]);
+			parts.extend([large_separator(), footer]);
 		}
 		parts.push(self.buttons(extra.is_none()));
 		parts
 	}
 
-	fn header(&self, parts: &mut Vec<Value>, length: usize, extra: Option<Tint>) {
+	fn header(&self, parts: &mut Vec<Component>, length: usize, extra: Option<Tint>) {
 		let item = &self.file.item;
 		let icon = extra
 			.map(|t| emojis::section_prefix(item.kind().unwrap_or("Workshop"), t))
@@ -121,18 +124,14 @@ impl<'a> Card<'a> {
 			self.image.filter(|_| length > 0)
 		};
 		if let Some(icon) = accessory {
-			parts.push(json!({
-				"type": SECTION,
-				"components": header,
-				"accessory": { "type": THUMBNAIL, "media": { "url": icon } }
-			}));
+			parts.push(section(header.into(), icon));
 		} else {
 			parts.extend(header);
 		}
 	}
 
-	fn media(&self, components: &mut Vec<Value>, length: usize) {
-		let gallery = &self.file.gallery;
+	fn media(&self, components: &mut Vec<Component>, length: usize) {
+		let images = &self.file.gallery;
 		// Artwork and screenshots keep the main image below the description
 		// even when the payload budget requires shortening the text.
 		if self.file.is_visual() {
@@ -141,21 +140,18 @@ impl<'a> Card<'a> {
 				_ => self.image,
 			};
 			if let Some(url) = media {
-				components.push(json!({ "type": MEDIA_GALLERY, "items": [{ "media": { "url": url } }] }));
+				components.push(gallery([url], None));
 			}
-		} else if !gallery.is_empty() && length >= 500 {
-			let items: Vec<_> = gallery
-				.iter()
-				.take(if length >= 1000 { MAX_GALLERY_ITEMS } else { 1 })
-				.map(|image| json!({ "media": { "url": image.url } }))
-				.collect();
-			components.push(json!({ "type": MEDIA_GALLERY, "items": items }));
+		} else if !images.is_empty() && length >= 500 {
+			let limit = if length >= 1000 { MAX_GALLERY_ITEMS } else { 1 };
+			let urls = images.iter().take(limit).map(|image| image.url.as_str());
+			components.push(gallery(urls, None));
 		}
 	}
 
-	fn buttons(&self, compact: bool) -> Value {
-		let File { item, video, id: item_id, tint, .. } = self.file;
-		let (origin, steam, tint) = (self.origin, self.steam, *tint);
+	fn buttons(&self, compact: bool) -> Component {
+		let File { item, video, id: item_id, artwork, .. } = self.file;
+		let (origin, steam, tint) = (self.origin, self.steam, artwork.tint);
 		let mut buttons = vec![open_in_steam(origin, tint, steam, compact)];
 		if item.kind().is_none() {
 			buttons.push(link_button(
@@ -168,9 +164,7 @@ impl<'a> Card<'a> {
 		}
 
 		if let Some(Video::YouTube { id }) = video {
-			buttons.push(
-				json!({ "type": BUTTON, "style": LINK_BUTTON, "label": "YouTube", "url": Video::watch(id) }),
-			);
+			buttons.push(Button::new("YouTube", Video::watch(id), None));
 		}
 		let more = creator_items_url(item);
 		buttons.push(link_button(origin, tint, "More by creator", emojis::USER, &more));
@@ -199,7 +193,7 @@ fn workshop_stats(item: &WorkshopItem, extra: Option<Tint>) -> String {
 	stats
 }
 
-fn footer(item: &WorkshopItem, extra: Option<Tint>) -> Option<Value> {
+fn footer(item: &WorkshopItem, extra: Option<Tint>) -> Option<Component> {
 	let mut footer = Vec::new();
 	let tags: Vec<_> = item
 		.tags

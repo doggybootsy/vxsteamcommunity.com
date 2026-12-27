@@ -1,13 +1,13 @@
 use super::{push_row, row, title_link};
+use crate::component::Component;
 use crate::{
 	color::Tint,
 	community::badges::Badge,
 	emojis,
 	text::{group_digits, truncate},
 };
-use serde_json::Value;
 
-pub(super) fn rows(parts: &mut Vec<Value>, items: &[Badge], length: usize, extra: Option<Tint>) {
+pub(super) fn rows(parts: &mut Vec<Component>, items: &[Badge], length: usize, extra: Option<Tint>) {
 	if length == 0 {
 		return;
 	}

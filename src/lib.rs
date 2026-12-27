@@ -6,10 +6,12 @@ mod community;
 mod component;
 mod covers;
 mod emojis;
+mod html;
 mod http;
 mod page;
 mod privacy;
 mod profile;
+mod public_cache;
 mod routes;
 mod steam;
 mod text;
@@ -33,7 +35,7 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 	let mut url = routes::normalize(original.clone());
 
 	match url.path() {
-		"/" => return tinted_page(include_str!("html/www.html")),
+		"/" => return html::home(),
 		path if path == "/privacy" || path.starts_with("/privacy/") => return privacy::serve(&env, &url).await,
 		path if path == "/@" || path.starts_with("/@/") => return covers::serve(&url, &context).await,
 		_ => {}
@@ -53,18 +55,27 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 		return Response::redirect_with_status(steam_url(original.path(), original.query()), 302);
 	};
 
+	let deadline = http::Deadline::after(PREVIEW_MS);
+	let cache_key = public_cache::key(&request, &url, &route, json);
+	if let Some(key) = &cache_key
+		&& let Some(hit) = public_cache::lookup(key).await
+	{
+		return Ok(hit);
+	}
+
 	let mut steam = steam_url(url.path(), url.query());
 	steam.set_fragment(route.inventory_fragment().as_deref());
-	let mut page = Page { url: &url, steam, json };
+	let mut page = Page { url: &url, steam, json, cache_key };
 	let key = env
 		.secret("STEAM_API_KEY")
 		.map(|key| key.to_string())
 		.unwrap_or_default();
-	let result = http::within(PREVIEW_MS, preview(&mut page, route, &key))
+	let result = deadline
+		.run(preview(&mut page, route, &key))
 		.await
 		.unwrap_or_else(|error| Err(error.into()));
 
-	preview_response(result, page)
+	preview_response(result, page, &context)
 }
 
 async fn preview(page: &mut Page<'_>, route: Route<'_>, key: &str) -> std::result::Result<Output, steam::Error> {
@@ -78,11 +89,14 @@ async fn preview(page: &mut Page<'_>, route: Route<'_>, key: &str) -> std::resul
 			let preview = community::fetch(target, key, deadline)
 				.await
 				.ok_or(steam::Error::Missing)?;
-			let tint = deadline
+			let (tint, cache) = deadline
 				.run(thumbnail::community_tint(preview.image.as_deref()))
 				.await
 				.unwrap_or_default();
-			Ok(page.community(&preview, tint))
+			if page.cache_key.is_some() && (tint.is_none() || !public_cache::complete(&preview)) {
+				page.cache_key = None;
+			}
+			Ok(page.community(&preview, tint.unwrap_or_default(), cache))
 		}
 		Route::Player(id) => profile_page(page, id, key).await,
 		Route::Profile(name) => {
@@ -101,18 +115,35 @@ async fn profile_page(page: &mut Page<'_>, id: &str, key: &str) -> std::result::
 	Ok(page.profile(&profile))
 }
 
-fn preview_response(result: std::result::Result<Output, steam::Error>, page: Page<'_>) -> Result<Response> {
+fn preview_response(
+	result: std::result::Result<Output, steam::Error>,
+	page: Page<'_>,
+	context: &Context,
+) -> Result<Response> {
 	let mut response = match result {
-		Ok(Output::Html(html)) => return Response::from_html(html),
-		// Send the same escaped bytes used in the page's inline script.
-		Ok(Output::Json(Some(payload))) => Response::ok(payload)?,
-		Ok(Output::Json(None)) => error_response("No component layout fits Discord's limits", 422)?,
+		Ok(Output::Html(html)) => {
+			let mut response = Response::from_html(html)?;
+			if let Some(key) = page.cache_key {
+				public_cache::store(key, &mut response, context);
+				response.headers_mut().set("Cache-Control", "no-store")?;
+				response.headers_mut().set("X-VX-Cache", "miss")?;
+			}
+			return Ok(response);
+		}
+		Ok(Output::Json { body, diagnostics }) => {
+			let mut response = Response::ok(body)?;
+			if let Some(report) = diagnostics {
+				response.headers_mut().set("X-VX-Preview", &report)?;
+			}
+			response
+		}
+		Ok(Output::TooLarge) => json_error("No component layout fits Discord's limits", 422)?,
 		Err(error) => {
 			let status = preview_error_status(error);
 			if !page.json {
 				return Response::redirect_with_status(page.steam, 302);
 			}
-			error_response("Preview unavailable", status)?
+			json_error("Preview unavailable", status)?
 		}
 	};
 
@@ -151,12 +182,11 @@ fn steam_url(path: &str, query: Option<&str>) -> Url {
 
 fn open_in_steam(mut steam: Url) -> Result<Response> {
 	let Some(route) = routes::classify(&steam) else {
-		return error_response("Unsupported Steam destination", 404);
+		return html::error("Unsupported Steam destination", 404);
 	};
 	let fragment = route.inventory_fragment();
 	steam.set_fragment(fragment.as_deref());
-	let html = include_str!("html/open.html").replace("{{destination}}", &text::escape_html(steam.as_str()));
-	tinted_page(&html)
+	html::open(&steam)
 }
 
 fn legacy_image_redirect(mut url: Url, path: &str) -> Result<Response> {
@@ -173,18 +203,7 @@ fn legacy_image_redirect(mut url: Url, path: &str) -> Result<Response> {
 		.empty())
 }
 
-fn error_response(message: &str, status: u16) -> Result<Response> {
+fn json_error(message: &str, status: u16) -> Result<Response> {
 	let body = json!({ "message": message });
 	Ok(Response::from_json(&body)?.with_status(status))
-}
-
-fn tinted_page(template: &str) -> Result<Response> {
-	let tint = color::random_tint();
-	let hex = format!("#{:06x}", tint.rgb);
-	let html = template.replace("{{tint}}", &hex);
-
-	let mut response = Response::from_html(html)?;
-	response.headers_mut().set("Cache-Control", "no-store")?;
-
-	Ok(response)
 }

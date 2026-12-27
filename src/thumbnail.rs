@@ -4,7 +4,8 @@ use crate::{
 	http,
 };
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
-use std::io::Cursor;
+use std::{cell::RefCell, collections::VecDeque, io::Cursor};
+use worker::Date;
 
 const CACHE_SECONDS: u32 = 30 * 60;
 
@@ -33,12 +34,95 @@ pub fn workshop_image(url: &str, size: Option<(u32, u32)>) -> Option<String> {
 	(url.chars().count() <= MAX_MEDIA_URL_LENGTH && http::trusted_image(&url)).then_some(url)
 }
 
+#[derive(Clone, Copy, Default)]
+pub enum CacheStatus {
+	Hit,
+	Miss,
+	#[default]
+	Bypass,
+}
+
+impl CacheStatus {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Hit => "hit",
+			Self::Miss => "miss",
+			Self::Bypass => "bypass",
+		}
+	}
+}
+
+#[derive(Clone)]
 pub struct Thumbnail {
-	pub url: String,
 	pub width: u32,
 	pub height: u32,
 	pub content_type: Option<String>,
 	pub tint: Option<Tint>,
+	pub cache: CacheStatus,
+}
+
+// A warm isolate can reuse the result of a decode. Store only metadata for
+// public CDN images. The page's normal visibility checks still run every time.
+const MAX_ENTRIES: usize = 64;
+const MAX_AGE_SECONDS: u64 = 300;
+
+struct CachedImage {
+	url: String,
+	expires: u64,
+	thumbnail: Thumbnail,
+}
+
+thread_local! {
+	static IMAGES: RefCell<VecDeque<CachedImage>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn cached(url: &str, now: u64) -> Option<Thumbnail> {
+	IMAGES.with_borrow_mut(|images| {
+		images.retain(|entry| entry.expires > now);
+		let hit = images.iter().find(|entry| entry.url == url)?;
+		Some(Thumbnail { cache: CacheStatus::Hit, ..hit.thumbnail.clone() })
+	})
+}
+
+fn remember(url: &str, thumbnail: &Thumbnail, expires: u64) {
+	IMAGES.with_borrow_mut(|images| {
+		// Another request may have populated this key during the download.
+		images.retain(|entry| entry.url != url);
+		if images.len() == MAX_ENTRIES {
+			images.pop_front();
+		}
+		images.push_back(CachedImage { url: url.to_owned(), expires, thumbnail: thumbnail.clone() });
+	});
+}
+
+fn cache_expiry(response: &http::Response) -> Option<u64> {
+	let headers = response.headers();
+	let policy = headers.get("cache-control").ok()??.to_ascii_lowercase();
+	let mut public = false;
+	let mut ttl = None;
+	for part in policy.split(',').map(str::trim) {
+		let (name, value) = part.split_once('=').unwrap_or((part, ""));
+		match name.trim() {
+			"private" | "no-cache" | "no-store" => return None,
+			"public" | "immutable" => public = true,
+			"max-age" | "s-maxage" => {
+				let seconds = value.trim().parse::<u64>().ok()?;
+				ttl = Some(seconds.min(ttl.unwrap_or(u64::MAX)));
+			}
+			_ => {}
+		}
+	}
+	if !public || response.status_code() != 200 || headers.has("set-cookie").ok()? {
+		return None;
+	}
+	if let Some(vary) = headers.get("vary").ok()?
+		&& !vary.trim().eq_ignore_ascii_case("accept-encoding")
+	{
+		return None;
+	}
+	let age = headers.get("age").ok()?.as_deref().unwrap_or("0").parse().ok()?;
+	let remaining = ttl?.saturating_sub(age);
+	(remaining > 0).then(|| Date::now().as_millis() + remaining.min(MAX_AGE_SECONDS) * 1000)
 }
 
 /// Decode all media from borrowed bytes so Wasm only needs one set of codecs.
@@ -78,34 +162,70 @@ pub fn sample_tint(image: &DynamicImage) -> Option<Tint> {
 	image_tint(pixels)
 }
 
-async fn read_image(response: http::Response) -> Option<DynamicImage> {
-	let body = http::bytes_limited(response, MAX_DOWNLOAD).await.ok()?;
-	decode(&body, None, (4096, 4096), MAX_DECODED_BYTES)
-}
+pub async fn fetch(url: Option<&str>) -> Option<Thumbnail> {
+	let url = url?;
+	// Exact keys only. Never retain signed queries, fragments or oversized URLs.
+	let allow_cache = url.len() <= 512 && !url.contains(['?', '#']);
+	if allow_cache && let Some(hit) = cached(url, Date::now().as_millis()) {
+		return Some(hit);
+	}
 
-/// Workshop cards also need image dimensions and MIME type for Open Graph.
-pub async fn fetch(url: String) -> Option<Thumbnail> {
-	let response = http::image(&url, CACHE_SECONDS).await.ok()?;
+	// http::image validates the initial Steam CDN URL and every redirect.
+	let response = http::image(url, CACHE_SECONDS).await.ok()?;
+	let expires = if allow_cache { cache_expiry(&response) } else { None };
 	let content_type = response.headers().get("content-type").ok().flatten().map(|header| {
 		let mime = header.split_once(';').map_or(header.as_str(), |(mime, _)| mime);
 		mime.trim().to_owned()
 	});
 
-	let image = read_image(response).await?;
-	Some(Thumbnail { url, width: image.width(), height: image.height(), content_type, tint: sample_tint(&image) })
+	let body = http::bytes_limited(response, MAX_DOWNLOAD).await.ok()?;
+	let image = decode(&body, None, (4096, 4096), MAX_DECODED_BYTES)?;
+	let mut thumbnail = Thumbnail {
+		width: image.width(),
+		height: image.height(),
+		content_type,
+		tint: sample_tint(&image),
+		cache: CacheStatus::Bypass,
+	};
+	if let Some(expires) = expires
+		&& thumbnail.tint.is_some()
+		&& thumbnail
+			.content_type
+			.as_deref()
+			.is_some_and(|mime| mime.starts_with("image/") && mime.len() <= 64)
+	{
+		thumbnail.cache = CacheStatus::Miss;
+		remember(url, &thumbnail, expires);
+	}
+	Some(thumbnail)
 }
 
-pub async fn community_tint(image: Option<&str>) -> Tint {
-	let Some(url) = image else { return Tint::default() };
-	let Ok(response) = http::image(url, CACHE_SECONDS).await else { return Tint::default() };
-	let Some(image) = read_image(response).await else { return Tint::default() };
-	sample_tint(&image).unwrap_or_default()
+pub async fn community_tint(image: Option<&str>) -> (Option<Tint>, CacheStatus) {
+	let Some(image) = fetch(image).await else { return Default::default() };
+	(image.tint, image.cache)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use image::{Rgba, RgbaImage, imageops::FilterType};
+
+	#[test]
+	fn metadata_cache_evicts_the_oldest_entry_and_expires_hits() {
+		let thumbnail = Thumbnail {
+			width: 3,
+			height: 2,
+			content_type: Some("image/png".to_owned()),
+			tint: Some(Tint::default()),
+			cache: CacheStatus::Miss,
+		};
+		for id in 0..=MAX_ENTRIES {
+			remember(&id.to_string(), &thumbnail, 100);
+		}
+		assert!(cached("0", 99).is_none());
+		assert!(cached("1", 99).is_some());
+		assert!(cached("1", 100).is_none());
+	}
 
 	#[test]
 	fn decoding_enforces_the_expected_format_and_size() {

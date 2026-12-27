@@ -60,6 +60,7 @@ async function preview(origin, path) {
 		return error(400, "Enter a supported Steam Community path starting with /.");
 	}
 
+	const started = performance.now();
 	const signal = AbortSignal.timeout(9000);
 	try {
 		const response = await fetch(url, { redirect: "manual", signal });
@@ -96,13 +97,22 @@ async function preview(origin, path) {
 		if (component?.type !== 17 || !Array.isArray(component.components)) {
 			return error(502, "The Worker returned an invalid component.");
 		}
-		return new Response(payload, {
-			headers: {
-				"Content-Type": "application/json; charset=utf-8",
-				"Cache-Control": "no-store",
-				"X-Preview-Origin": origin,
-			},
+		const headers = new Headers({
+			"Content-Type": "application/json; charset=utf-8",
+			"Cache-Control": "no-store",
+			"X-Preview-Origin": origin,
+			"X-Preview-Ms": String(Math.round(performance.now() - started)),
 		});
+		// Only the loopback Worker supplies layout and cache diagnostics.
+		const report = response.headers.get("X-VX-Preview");
+		if (
+			report &&
+			report.length <= 512 &&
+			["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+		) {
+			headers.set("X-VX-Preview", report);
+		}
+		return new Response(payload, { headers });
 	} catch {
 		if (signal.aborted) {
 			return error(504, "The preview timed out. Try again.");

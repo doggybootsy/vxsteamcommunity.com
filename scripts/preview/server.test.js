@@ -4,12 +4,17 @@ import { startServer, workerOrigin } from "./server.js";
 
 const payload = String.raw`{"component":{"type":17,"components":[{"type":10,"content":"Hi \u003c3"}]}}`;
 const calls = [];
+const diagnostics = JSON.stringify({ image: "hit", compact: true });
 const worker = serve({
 	hostname: "127.0.0.1",
 	port: 0,
 	fetch(request) {
 		calls.push(request);
 		switch (new URL(request.url).pathname) {
+			case "/app/8":
+				return new Response(payload, {
+					headers: { "Content-Type": "application/json", "X-VX-Preview": diagnostics },
+				});
 			case "/app/1":
 				return Response.redirect(new URL("/app/2", request.url));
 			case "/app/3":
@@ -91,6 +96,13 @@ test("returns exact component bytes and preserves raw path and query without cre
 	expect(calls[0].url).toBe(worker.url.origin + path + "&format=json");
 	expect(calls[0].headers.has("authorization")).toBe(false);
 	expect(calls[0].headers.has("cookie")).toBe(false);
+});
+
+test("passes local diagnostics separately from the original payload", async () => {
+	const response = await preview("/app/8");
+	expect(response.headers.get("X-VX-Preview")).toBe(diagnostics);
+	expect(response.headers.get("X-Preview-Ms")).toMatch(/^\d+$/);
+	expect(await response.text()).toBe(payload);
 });
 
 test("adds the debug parameter exactly once", async () => {

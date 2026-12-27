@@ -132,6 +132,44 @@ function showJSON(visible) {
 	json.hidden = !visible;
 }
 
+function showMetrics(headers, bytes, mediaTime) {
+	const rows = [
+		["Worker request", headers.get("X-Preview-Ms") + " ms"],
+		["Media and fonts", mediaTime + " ms"],
+		["Payload", bytes.toLocaleString() + " of 3,000 bytes"],
+	];
+	const report = headers.get("X-VX-Preview");
+	if (report) {
+		const info = JSON.parse(report);
+		const omissions = [];
+		if (!info.icons) {
+			omissions.push("optional icons");
+		}
+		if (info.omittedImages) {
+			omissions.push(info.omittedImages === 1 ? "1 image" : info.omittedImages + " images");
+		}
+		if (info.omittedBlocks) {
+			omissions.push(
+				info.omittedBlocks === 1 ? "1 text block" : info.omittedBlocks + " text blocks",
+			);
+		}
+		if (info.partial) {
+			omissions.push("profile details timed out");
+		}
+		rows.push(
+			["Image cache", { hit: "Hit", miss: "Miss", bypass: "Bypassed" }[info.image]],
+			["Card layout", info.compact ? "Compact" : "Full"],
+			["Omitted", omissions.join(" · ") || "None"],
+		);
+	}
+	byId("metrics").replaceChildren(
+		...rows.map(([label, value]) =>
+			element("div", "", element("dt", "", label), element("dd", "", value)),
+		),
+	);
+	byId("diagnostics").hidden = false;
+}
+
 function loaded(node) {
 	const video = node.localName === "video";
 	if (video ? node.readyState > 0 : node.complete) {
@@ -156,6 +194,7 @@ async function preview(input) {
 	showJSON(false);
 	byId("toggle").disabled = true;
 	byId("limits").textContent = "";
+	byId("diagnostics").hidden = true;
 	status.textContent = "Loading preview…";
 	try {
 		const path = steamPath(input);
@@ -180,6 +219,7 @@ async function preview(input) {
 		}
 		const origin = response.headers.get("X-Preview-Origin");
 		byId("source").textContent = new URL(origin).host;
+		const mediaStart = performance.now();
 		const { card, count } = renderCard(payload.component, origin);
 		const size = new TextEncoder().encode(raw).length;
 		byId("limits").textContent = count + "/40 components · " + size + "/3000 bytes";
@@ -204,6 +244,7 @@ async function preview(input) {
 		if (missing.length || card.querySelector(".unavailable")) {
 			status.textContent = "Some media could not load. The preview may be incomplete.";
 		}
+		showMetrics(response.headers, size, Math.round(performance.now() - mediaStart));
 		window.__previewReady = true;
 	} catch (error) {
 		if (request.signal.aborted) {
