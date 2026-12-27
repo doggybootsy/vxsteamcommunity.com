@@ -64,7 +64,7 @@ pub fn embed(title: &str, steam: &str, tint: Tint, meta: Meta, payload: Option<P
 	let discord = payload
 		.map(|p| format!(include_str!("html/discord.html"), payload = p.json))
 		.unwrap_or_default();
-	
+
 	render_page(
 		title,
 		tint,

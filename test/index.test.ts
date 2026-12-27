@@ -109,8 +109,8 @@ it.each(["/privacy", "/privacy/"])("serves %s locally without contacting Steam",
 	expect(html).toContain("<h2>Test section</h2>");
 	expect(html).toContain("<li><strong>Bold</strong></li>");
 	expect(html).toContain('<a href="/">Home</a>');
-	expect(html).toContain('<a href="/privacy/2026-23-12.md">December 23, 2026</a>');
-	expect(html).not.toContain('href="/privacy/2026-24-12.md"');
+	expect(html).toContain('<a href="/privacy/2026-23-12">December 23, 2026</a>');
+	expect(html).not.toContain('href="/privacy/2026-24-12');
 	expect(html).not.toContain("{{content}}");
 	expect(fetch).not.toHaveBeenCalled();
 });
